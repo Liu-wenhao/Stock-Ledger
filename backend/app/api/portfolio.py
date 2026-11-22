@@ -37,9 +37,12 @@ from app.schemas.portfolio import (
     StrategyResponse,
     BacktestCandlesResponse,
     BacktestResponse,
+    BacktestValidationResponse,
 )
 from app.services import benchmarks, ledger, review
 from app.services.ak_backtest import backtest_candles, engine_source, run_book_backtest
+from app.services.backtest_quality import BacktestOptions
+from app.services.backtest_validation import ValidationSettings, run_rolling_validation
 from app.services.market_scope import current_market
 from app.services.position_scope import position_symbols
 from app.services.signals import build_holdings_advice, build_indicator_history
@@ -543,12 +546,42 @@ def trading_strategy_engine():
 def analysis_backtest(
     start: date | None = Query(None),
     end: date | None = Query(None),
+    execution: Literal["next_open", "current_close"] = Query("next_open"),
+    risk_free_rate_pct: float = Query(0, ge=-5, le=30),
+    slippage_multiplier: float = Query(1, ge=1, le=5),
     db: Session = Depends(get_db),
 ):
-    """AKQuant replay of the price-page rules. Separate from ledger P&L."""
+    """Read-only AKQuant replay of fixed rules, separate from ledger P&L."""
     if start and end and start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
-    return run_book_backtest(db, current_market(), start, end)
+    try:
+        options = BacktestOptions(execution, risk_free_rate_pct, slippage_multiplier)
+        return run_book_backtest(db, current_market(), start, end, options=options)
+    except ValueError as exception:
+        raise HTTPException(status_code=422, detail=str(exception)) from exception
+
+
+@router.get("/analysis/backtest/validation", response_model=BacktestValidationResponse)
+def analysis_backtest_validation(
+    start: date | None = Query(None),
+    end: date | None = Query(None),
+    train_sessions: int = Query(252, ge=120, le=1260),
+    test_sessions: int = Query(63, ge=20, le=252),
+    holdout_sessions: int = Query(63, ge=20, le=252),
+    min_closed_cycles: int = Query(20, ge=5, le=500),
+    risk_free_rate_pct: float = Query(0, ge=-5, le=30),
+    db: Session = Depends(get_db),
+):
+    """Manual fixed-rule rolling validation; never fits or activates strategies."""
+    if start and end and start > end:
+        raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    try:
+        settings = ValidationSettings(
+            train_sessions, test_sessions, holdout_sessions, min_closed_cycles, risk_free_rate_pct,
+        )
+        return run_rolling_validation(db, current_market(), start, end, settings=settings)
+    except ValueError as exception:
+        raise HTTPException(status_code=422, detail=str(exception)) from exception
 
 
 @router.get("/analysis/backtest/candles", response_model=BacktestCandlesResponse)

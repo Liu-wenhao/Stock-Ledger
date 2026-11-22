@@ -1,4 +1,4 @@
-"""Replay the price-page buy rules with AKQuant. Does not change the ledger."""
+"""Evaluate fixed buy rules with explicit execution and data assumptions, without trading."""
 
 from __future__ import annotations
 
@@ -8,12 +8,25 @@ import math
 import time
 from collections import defaultdict
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.entities import BreadthDay, SymbolMeta
+from app.services.backtest_quality import (
+    HISTORY_DEPTH,
+    MARKET_CURRENCIES,
+    MARKET_TIMEZONES,
+    WARMUP_BARS,
+    BacktestOptions,
+    BacktestSnapshot,
+    coverage_row,
+    data_fingerprint,
+    normalize_bars,
+    session_days,
+)
 from app.services.market_bars import data_version
 from app.services.market_scope import market_of
 from app.services.position_scope import position_symbols
@@ -94,19 +107,17 @@ def _spendable(cash: float) -> float:
 
 
 def _series(history, current: float) -> list[float]:
-    values = [float(item) for item in history]
-    if not values or abs(values[-1] - current) > 1e-8:
-        values.append(float(current))
-    return values
+    return [float(item) for item in history]
 
 
 def _build_strategy_class():
     from akquant import Strategy
-    from akquant.backtest.fill_mode import CurrentClose
+    from akquant.backtest.fill_mode import CurrentClose, NextOpen
 
     class BookStrategy(Strategy):
         # 反转规则算单笔风险用的总本金；没给时退回这只自己的现金。
         risk_base = 0.0
+        signal_execution = "next_open"
 
         def __init__(self):
             super().__init__()
@@ -114,15 +125,91 @@ def _build_strategy_class():
             self.opening: dict[str, dict] = {}
             self.state: dict[str, dict] = {}
             self.cooldown: dict[str, int] = {}
+            self.cooldown_start: dict[str, int] = {}
             self.ticks: dict[str, int] = {}
+            self.fill_log: list[dict] = []
+
+        def _fill_mode(self):
+            return CurrentClose() if self.signal_execution == "current_close" else NextOpen()
+
+        def on_order(self, order):
+            status = str(order.status).rsplit(".", 1)[-1].lower()
+            if status not in {"rejected", "cancelled", "canceled", "expired"}:
+                return
+            state = self.state.get(order.symbol)
+            if state is None:
+                return
+            side = str(order.side).rsplit(".", 1)[-1].lower()
+            if side == "sell":
+                state["closing"] = False
+                before = state.pop("trim_before", None)
+                if before is not None and not float(order.filled_quantity or 0):
+                    state["sold_15"], state["sold_25"] = before
+            elif float(state.get("add_qty") or 0) and not float(order.filled_quantity or 0):
+                state["batches"] = max(1, int(state["batches"]) - 1)
+                state["add_qty"] = 0
+
+        def on_trade(self, trade):
+            symbol = trade.symbol
+            side = str(trade.side).rsplit(".", 1)[-1].lower()
+            quantity = float(trade.quantity)
+            price = float(trade.price)
+            order = self.get_order(trade.order_id)
+            self.fill_log.append({
+                "timestamp": trade.timestamp,
+                "signal_timestamp": getattr(order, "created_at", trade.timestamp),
+                "side": side,
+                "quantity": quantity,
+                "price": price,
+                "commission": float(trade.commission),
+                "tag": str(getattr(order, "tag", "") or ""),
+            })
+            state = self.state.get(symbol)
+            if side == "buy":
+                if state is None:
+                    opened = self.opening.pop(symbol, {})
+                    rules = opened.get("rules") or self.pending.pop(symbol, "")
+                    state = {
+                        "rules": rules,
+                        "init_entry": price,
+                        "entry": price,
+                        "last_buy_price": price,
+                        "high": price,
+                        "atr0": float(opened.get("atr0") or 0),
+                        "held_days": 0,
+                        "trend": bool(opened.get("trend")),
+                        "slice": int(opened.get("slice") or 0),
+                        "batches": int(opened.get("batches") or 1),
+                        "last_add_day": 0,
+                        "shares": quantity,
+                        "add_qty": 0.0,
+                        "sold_15": False,
+                        "sold_25": False,
+                        "closing": False,
+                    }
+                    self.state[symbol] = state
+                else:
+                    previous = float(state["shares"])
+                    state["entry"] = (float(state["entry"]) * previous + price * quantity) / (previous + quantity)
+                    state["shares"] = previous + quantity
+                    state["last_buy_price"] = price
+                    state["add_qty"] = max(0.0, float(state.get("add_qty") or 0) - quantity)
+            elif state is not None:
+                state["shares"] = max(0.0, float(state["shares"]) - quantity)
+                if state["shares"] <= 1e-6:
+                    self.state.pop(symbol, None)
+                    self.pending.pop(symbol, None)
+                    self.opening.pop(symbol, None)
+                    self.cooldown[symbol] = _LOSS_COOLDOWN
+                    self.cooldown_start[symbol] = trade.timestamp
 
         def _bars(self, bar):
             symbol = bar.symbol
-            closes = _series(self.get_history(140, symbol, "close"), bar.close)
-            opens = _series(self.get_history(140, symbol, "open"), bar.open)
-            highs = _series(self.get_history(140, symbol, "high"), bar.high)
-            lows = _series(self.get_history(140, symbol, "low"), bar.low)
-            volumes = _series(self.get_history(140, symbol, "volume"), bar.volume)
+            closes = _series(self.get_history(HISTORY_DEPTH, symbol, "close"), bar.close)
+            opens = _series(self.get_history(HISTORY_DEPTH, symbol, "open"), bar.open)
+            highs = _series(self.get_history(HISTORY_DEPTH, symbol, "high"), bar.high)
+            lows = _series(self.get_history(HISTORY_DEPTH, symbol, "low"), bar.low)
+            volumes = _series(self.get_history(HISTORY_DEPTH, symbol, "volume"), bar.volume)
             size = min(len(closes), len(opens), len(highs), len(lows), len(volumes))
             rows = []
             for i in range(size):
@@ -195,19 +282,26 @@ def _build_strategy_class():
             # so the exit reason survives into trades_df.exit_tag and the chart.
             held = float(self.get_position(symbol) or 0)
             if held > 0:
-                # 信号当天按收盘价卖出
-                self.sell(symbol=symbol, quantity=int(held), tag=tag, fill_mode=CurrentClose())
+                self.cancel_all_orders(symbol)
+                state = self.state.get(symbol)
+                if state is not None:
+                    state["closing"] = True
+                self.sell(symbol=symbol, quantity=int(held), tag=tag, fill_mode=self._fill_mode())
             else:
                 self.close_position(symbol)
-            self.cooldown[symbol] = _LOSS_COOLDOWN
 
-        def _trim(self, symbol: str, held: float, keep_fraction: float, tag: str = "分批止盈") -> None:
+        def _trim(self, symbol: str, held: float, keep_fraction: float, tag: str = "分批止盈", second_target: bool = False) -> None:
             lot = 100 if market_of(symbol) == "cn" else 1
             qty = int(held)
             keep = max(lot, int(qty * keep_fraction / lot) * lot)
             if keep >= qty:
                 return
-            self.sell(symbol=symbol, quantity=qty - keep, tag=tag, fill_mode=CurrentClose())
+            state = self.state.get(symbol)
+            if state is not None:
+                state["trim_before"] = (state["sold_15"], state["sold_25"])
+                state["sold_15"] = True
+                state["sold_25"] = state["sold_25"] or second_target
+            self.sell(symbol=symbol, quantity=qty - keep, tag=tag, fill_mode=self._fill_mode())
 
         def on_bar(self, bar):
             symbol = bar.symbol
@@ -215,10 +309,11 @@ def _build_strategy_class():
             self.ticks[symbol] = tick
             held = float(self.get_position(symbol) or 0)
             rows, closes = self._bars(bar)
+            if not math.isfinite(float(bar.volume)) or float(bar.volume) <= 0:
+                return
             if held > 0:
                 state = self.state.get(symbol)
                 if state is None:
-                    # 建仓单在信号当天收盘成交，这里是成交后的第一根 K 线。
                     atrs = wilder_atr(rows)
                     opened = self.opening.pop(symbol, {})
                     self.pending.pop(symbol, None)
@@ -244,17 +339,6 @@ def _build_strategy_class():
                     self.state[symbol] = state
                 else:
                     state["held_days"] = int(state.get("held_days") or 0) + 1
-                    pending_add = float(state.get("add_qty") or 0)
-                    if pending_add:
-                        if held + 1e-6 >= float(state.get("shares") or 0) + pending_add * 0.5:
-                            old = float(state.get("shares") or 0)
-                            fill = float(state.get("add_fill_price") or 0) or float(bar.open or bar.close)
-                            if old > 0:
-                                state["entry"] = (float(state["entry"]) * old + fill * pending_add) / (old + pending_add)
-                            state["last_buy_price"] = fill
-                            state["shares"] = old + pending_add
-                        state["add_qty"] = 0
-                        state["add_fill_price"] = 0.0
                 if state["closing"]:
                     return
 
@@ -284,20 +368,20 @@ def _build_strategy_class():
                 exit_tag = broken_reason or time_reason or stale_reason
                 if exit_tag:
                     self._book_flat(symbol, tag=exit_tag)
-                    state["closing"] = True
                     return
 
                 # 2. 吊灯移动止盈 & 反转触及MA20止盈（解除原 runner 死锁，全天候生效）
                 trail_reason = self._trail(primary, init_entry, close, high, ma20, state["high"], atr0, atr_t) if atr0 > 0 else ""
                 if trail_reason:
                     self._book_flat(symbol, tag=trail_reason)
-                    state["closing"] = True
                     return
 
                 # 2b. 卖出规则：四条卖出规则任一条当天刚成立（前一天还不成立），整笔清仓
                 if fresh_sells:
                     self._book_flat(symbol, tag="卖出规则：" + "、".join(fresh_sells))
-                    state["closing"] = True
+                    return
+
+                if self.get_open_orders(symbol):
                     return
 
                 # 3. 趋势策略专属：+1.5R 与 +2.5R 分批减仓，尾仓交给上面的 ATR 吊灯
@@ -308,17 +392,13 @@ def _build_strategy_class():
                     gain = close - init_entry
                     if qty >= lot * 3:
                         if gain >= 2.5 * risk and not state["sold_25"]:
-                            self._trim(symbol, held, 1 / 3 if not state["sold_15"] else 0.5, tag="+2.5R减仓1/3")
-                            state["sold_15"] = True
-                            state["sold_25"] = True
+                            self._trim(symbol, held, 1 / 3 if not state["sold_15"] else 0.5, tag="+2.5R减仓1/3", second_target=True)
                             return
                         if gain >= 1.5 * risk and not state["sold_15"]:
                             self._trim(symbol, held, 2 / 3, tag="+1.5R减仓1/3")
-                            state["sold_15"] = True
                             return
 
-                # 4. 趋势策略分批加仓：收盘高于成本且比上一批抬升至少 0.25*ATR0，当天按收盘价买入
-                if state["trend"] and int(state["batches"]) < 3 and not state["sold_15"]:
+                if state["trend"] and int(state["batches"]) < 3 and not state["sold_15"] and not self.get_open_orders():
                     last_add_day = int(state.get("last_add_day") or 0)
                     min_step = float(state.get("last_buy_price") or entry) + 0.25 * atr0
                     if close > entry and close >= min_step and held_days > last_add_day:
@@ -326,23 +406,26 @@ def _build_strategy_class():
                         add = min(int(state["slice"]), affordable)
                         if add >= lot:
                             label = RULE_NAME.get(primary, "趋势加仓")
-                            self.buy(symbol=symbol, quantity=add, tag=label, fill_mode=CurrentClose())
                             state["add_qty"] = add
                             state["add_fill_price"] = close
                             state["batches"] = int(state["batches"]) + 1
                             state["last_add_day"] = held_days
+                            self.buy(symbol=symbol, quantity=add, tag=label, fill_mode=self._fill_mode())
                 return
 
             # ==================== 空仓扫描与首笔建仓 ====================
             # 上一根的买单没有变成持仓，清掉没成交的规则，避免后面误用。
             self.state.pop(symbol, None)
+            if self.get_open_orders():
+                return
             self.pending.pop(symbol, None)
             self.opening.pop(symbol, None)
             waiting = self.cooldown.get(symbol, 0)
             if waiting:
-                self.cooldown[symbol] = waiting - 1
+                if bar.timestamp != self.cooldown_start.get(symbol):
+                    self.cooldown[symbol] = waiting - 1
                 return
-            if len(rows) < 25:
+            if len(rows) < WARMUP_BARS:
                 return
             packs = _alpha_strategies(rows, _rsi(closes), _stop_candle(rows), is_etf(symbol))
             ready = [pack for pack in packs if pack.get("ready")]
@@ -386,13 +469,47 @@ def _build_strategy_class():
                 "atr0": atr0,
                 "tick": tick,
             }
-            # 信号当天按收盘价买入
-            self.buy(symbol=symbol, quantity=quantity, tag=names, fill_mode=CurrentClose())
             self.pending[symbol] = ",".join(ids)
+            self.buy(symbol=symbol, quantity=quantity, tag=names, fill_mode=self._fill_mode())
 
     return BookStrategy
 
 _Strategy = _build_strategy_class()
+
+
+def _build_hold_class():
+    from akquant import Strategy
+    from akquant.backtest.fill_mode import CurrentClose, NextOpen
+
+    class HoldStrategy(Strategy):
+        signal_execution = "next_open"
+
+        def __init__(self):
+            super().__init__()
+            self.submitted = False
+
+        def on_order(self, order):
+            status = str(order.status).rsplit(".", 1)[-1].lower()
+            if status in {"rejected", "cancelled", "canceled", "expired"} and not float(order.filled_quantity or 0):
+                self.submitted = False
+
+        def on_bar(self, bar):
+            if self.submitted or float(bar.volume) <= 0:
+                return
+            history = self.get_history(HISTORY_DEPTH, bar.symbol, "close")
+            if sum(math.isfinite(float(value)) for value in history) < WARMUP_BARS:
+                return
+            lot = 100 if market_of(bar.symbol) == "cn" else 1
+            quantity = int(_spendable(float(self.cash)) / float(bar.close) / lot) * lot
+            self.submitted = True
+            if quantity >= lot:
+                mode = CurrentClose() if self.signal_execution == "current_close" else NextOpen()
+                self.buy(symbol=bar.symbol, quantity=quantity, tag="买入不动", fill_mode=mode)
+
+    return HoldStrategy
+
+
+_HoldStrategy = _build_hold_class()
 
 _advice_cache: dict[tuple, dict[str, list[dict]]] = {}
 
@@ -509,20 +626,19 @@ def _symbols(db: Session, market: str) -> list[str]:
 
 
 def _frame(symbol: str, bars: list[dict]) -> pd.DataFrame:
+    bars, invalid, warnings = normalize_bars(bars)
+    if invalid:
+        raise ValueError("；".join(warnings))
     rows = []
     for bar in bars:
-        close = bar.get("c")
-        if not close:
-            continue
-        close = float(close)
         rows.append(
             {
                 "date": bar["d"],
-                "open": float(bar.get("o") or close),
-                "high": float(bar.get("h") or close),
-                "low": float(bar.get("l") or close),
-                "close": close,
-                "volume": float(bar.get("v") or 0),
+                "open": bar["o"],
+                "high": bar["h"],
+                "low": bar["l"],
+                "close": bar["c"],
+                "volume": bar["v"],
                 "symbol": symbol,
             }
         )
@@ -561,8 +677,9 @@ def backtest_candles(
     key = str(symbol or "").strip().upper()
     meta = db.query(SymbolMeta).filter(SymbolMeta.symbol == key).first()
     payload = {"symbol": key, "name": meta.name if meta else None, "candles": []}
-    bars = _backtest_bars(db, key)
-    rows = [bar for bar in bars if bar.get("c")]
+    rows, invalid, warnings = normalize_bars(_backtest_bars(db, key))
+    if invalid:
+        raise ValueError("；".join(warnings))
     dates = [str(bar["d"])[:10] for bar in rows]
     lo = bisect.bisect_left(dates, start.isoformat()) if start else 0
     hi = bisect.bisect_right(dates, end.isoformat()) if end else len(rows)
@@ -600,9 +717,9 @@ def backtest_candles(
         candles.append(
             {
                 "d": dates[i],
-                "o": float(rows[i].get("o") or rows[i]["c"]),
-                "h": float(rows[i].get("h") or rows[i]["c"]),
-                "l": float(rows[i].get("l") or rows[i]["c"]),
+                "o": rows[i]["o"],
+                "h": rows[i]["h"],
+                "l": rows[i]["l"],
                 "c": float(rows[i]["c"]),
                 "v": float(rows[i].get("v") or 0),
                 "checks": checks,
@@ -632,20 +749,28 @@ def engine_source() -> str:
 
     trend = ", ".join(f'"{name}"' for name in sorted(_TREND_RULES))
     header = (
+        "import math\n"
+        "from statistics import mean\n"
         "from app.services.market_scope import market_of\n"
-        "from app.services.signals import _rsi, _stop_candle, is_etf, wilder_atr\n"
-        "from akquant.backtest.fill_mode import CurrentClose\n"
+        "from app.services.signals import (\n"
+        "    _bandwidths, _bearish_pattern, _bullish_pattern, _percentile,\n"
+        "    _rsi, _stop_candle, is_etf, wilder_atr,\n"
+        ")\n"
         "\n"
-        f"_LOSS_COOLDOWN = {_LOSS_COOLDOWN}          # 清仓后强制冷却的交易日数\n"
-        f"_TREND_RULES = {{{trend}}}  # 分三批建仓的趋势规则\n"
-        f"_REVERSAL_RISK = {_REVERSAL_RISK}       # 反转规则单笔止损亏损占总本金的上限\n"
-        f"_US_SLIPPAGE = {_US_SLIPPAGE}      # 美股每笔成交按价格的这个比例向不利方向滑点\n"
-        "# 同日共振时的主导规则顺序\n"
+        f"HISTORY_DEPTH = {HISTORY_DEPTH}\n"
+        f"WARMUP_BARS = {WARMUP_BARS}\n"
+        f"RULE_NAME = {RULE_NAME!r}\n"
+        f"_LOSS_COOLDOWN = {_LOSS_COOLDOWN}\n"
+        f"_TREND_RULES = {{{trend}}}\n"
+        f"_REVERSAL_RISK = {_REVERSAL_RISK}\n"
+        f"_US_SLIPPAGE = {_US_SLIPPAGE}\n"
         "_PRIORITY = (\n" + "".join(f'    "{name}",\n' for name in _PRIORITY) + ")\n"
         "\n"
         + inspect.getsource(_stop_multiple)
         + "\n"
         + inspect.getsource(_spendable)
+        + "\n"
+        + inspect.getsource(_series)
     )
     checks_src = textwrap.dedent(inspect.getsource(alpha_checks))
     book_src = textwrap.dedent(inspect.getsource(_build_strategy_class))
@@ -663,7 +788,7 @@ def engine_source() -> str:
             "# ===== 1. 运行参数与依赖 =====\n" + header.rstrip(),
             "# ===== 2. 四条买入规则目录（硬条件 / 辅助条件 / 止损 / 离场）=====\n" + catalog_src.rstrip(),
             "# ===== 3. 买入判定：硬条件全中，辅助条件按门槛 =====\n" + checks_src.rstrip(),
-            "# ===== 4. 执行引擎：信号当天收盘成交，建仓、加仓、止盈止损、清仓冷却 =====\n" + book_src.rstrip(),
+            "# ===== 4. 执行引擎：默认收盘确认、下个交易日开盘成交，含旧收盘口径对照 =====\n" + book_src.rstrip(),
             "# ===== 5. 四条卖出规则：任一条当天刚成立，持仓整笔清仓 =====\n" + sell_src,
         ]
     ) + "\n"
@@ -681,6 +806,133 @@ def _stakes(sleeves: list[str], total: float = CASH) -> list[float]:
     ]
 
 
+def freeze_backtest_data(
+    db: Session, market: str, start: date | None = None, end: date | None = None,
+    *, include_index: bool = True,
+) -> BacktestSnapshot:
+    from app.services import market_bars
+    from app.services.review import sleeve_choices, sleeve_of
+    from app.services.trading_sessions import completed_session
+
+    if start and end and start > end:
+        raise ValueError("开始日期不能晚于结束日期")
+    if market not in MARKET_TIMEZONES:
+        raise ValueError("回测仅支持美股、A股和港股")
+    completed = completed_session(market) if market == "hk" else market_bars.last_session(market)
+    if completed is None:
+        raise ValueError("无法确认已收盘交易日，未使用未完成日线")
+    through = min(completed, end) if end else completed
+    if start and start > through:
+        raise ValueError("所选开始日期晚于最近已收盘交易日")
+    symbols = tuple(_symbols(db, market))
+    names = {
+        row.symbol: row.name for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(symbols)).all()
+    } if symbols else {}
+    chosen = sleeve_choices(db, get_settings().default_portfolio_id)
+    sleeves = tuple("even" if len(symbols) < 4 else sleeve_of(symbol, chosen) for symbol in symbols)
+    total = _MARKET_CASH.get(market, CASH)
+    each = int(total * _EVEN_SHARE * 100) // max(len(symbols), 1) / 100
+    stakes = tuple([each] * len(symbols) if len(symbols) < 4 else _stakes(list(sleeves), total))
+    histories = {}
+    errors = {}
+    invalid_counts = {}
+    source_warnings = {}
+    for symbol in symbols:
+        try:
+            bars, invalid, warnings = normalize_bars(_backtest_bars(db, symbol, end=through), end=through)
+            histories[symbol] = bars
+            invalid_counts[symbol] = invalid
+            source_warnings[symbol] = warnings
+            if invalid:
+                errors[symbol] = "存在不完整或不唯一日线，未使用补造价格回测"
+            elif not bars:
+                errors[symbol] = "没有已收盘的完整日线，请先回填数据"
+        except Exception as exception:
+            histories[symbol] = []
+            invalid_counts[symbol] = 0
+            source_warnings[symbol] = []
+            errors[symbol] = str(exception) if isinstance(exception, ValueError) else "日线没有取到"
+            logger.warning("冻结回测日线失败 %s: %s", symbol, exception)
+    actual_start = start
+    if actual_start is None:
+        ready_dates = [bars[WARMUP_BARS]["d"] for bars in histories.values() if len(bars) > WARMUP_BARS]
+        if ready_dates:
+            actual_start = date.fromisoformat(max(ready_dates))
+        else:
+            first_dates = [bars[0]["d"] for bars in histories.values() if bars]
+            actual_start = date.fromisoformat(min(first_dates)) if first_dates else None
+    index_bars = []
+    if include_index and market == "us" and symbols:
+        try:
+            index_bars, invalid, _ = normalize_bars(_backtest_bars(db, _US_INDEX, end=through), end=through)
+            if invalid:
+                index_bars = []
+        except Exception as exception:
+            logger.warning("冻结基准日线失败 %s: %s", _US_INDEX, exception)
+    fingerprint = data_fingerprint({
+        "market": market,
+        "symbols": symbols,
+        "names": names,
+        "sleeves": sleeves,
+        "stakes": stakes,
+        "histories": histories,
+        "errors": errors,
+        "invalid_counts": invalid_counts,
+        "index_bars": index_bars,
+        "through": through.isoformat(),
+        "metadata": data_version(db, market, [symbol for symbol in symbols if _uses_market_store(symbol)]),
+    })
+    return BacktestSnapshot(
+        market=market, symbols=symbols, names=names, histories=histories, errors=errors,
+        invalid_counts=invalid_counts, source_warnings=source_warnings, sleeves=sleeves, stakes=stakes,
+        total=total, idle=round(total - sum(stakes), 2), start=actual_start, end=through,
+        requested_start=start, requested_end=end, data_version=fingerprint, index_bars=index_bars,
+    )
+
+
+def _engine_kwargs(market: str, symbol: str, cash: float, options: BacktestOptions) -> dict:
+    from app.services.trading_sessions import _calendar
+
+    kwargs = {
+        "initial_cash": cash,
+        "symbols": symbol,
+        "history_depth": HISTORY_DEPTH,
+        "warmup_period": 0,
+        "show_progress": False,
+        "timezone": MARKET_TIMEZONES.get(market, "UTC"),
+        "volume_limit_pct": 0.05,
+        "trading_calendar": [stamp.date() for stamp in _calendar(market).sessions],
+    }
+    if market == "cn":
+        kwargs.update(
+            broker_profile="cn_stock_t1_low_fee",
+            commission_rate=_CN_COMMISSION,
+            min_commission=0.0,
+            stamp_tax_rate=0.0 if is_etf(symbol) else _CN_STAMP_TAX,
+            transfer_fee_rate=0.000005,
+            slippage={"type": "percent", "value": 0.0001 * options.slippage_multiplier},
+        )
+    else:
+        kwargs.update(
+            commission_rate=0.0005,
+            min_commission=1.0,
+            lot_size=1,
+            t_plus_one=False,
+            slippage={"type": "percent", "value": _US_SLIPPAGE * options.slippage_multiplier},
+        )
+    return kwargs
+
+
+def _result_curve(result, start: date | None, end: date | None, market: str | None = None) -> dict[str, float]:
+    values = {}
+    for stamp, value in result.equity_curve.items():
+        day = _trade_day(stamp, market)
+        if (start is None or day >= start.isoformat()) and (end is None or day <= end.isoformat()):
+            if math.isfinite(float(value)):
+                values[day] = float(value)
+    return values
+
+
 def _one(
     db: Session,
     symbol: str,
@@ -691,7 +943,12 @@ def _one(
     cash: float,
     mood: dict | None = None,
     risk_base: float | None = None,
+    *,
+    options: BacktestOptions | None = None,
+    frozen_bars: list[dict] | None = None,
+    source_error: str = "",
 ) -> dict:
+    options = options or BacktestOptions()
     item = {
         "symbol": symbol,
         "name": name,
@@ -703,6 +960,7 @@ def _one(
         "end_value": None,
         "cash": round(float(cash), 2),
         "pnl": None,
+        "total_fees": None,
         "rule": "",
         "error": "",
         "trades": [],
@@ -710,9 +968,19 @@ def _one(
         "curve": {},
         "closes": {},
         "cycles": [],
+        "hold_curve": {},
+        "warnings": [],
     }
+    if source_error:
+        item["error"] = source_error
+        return item
     try:
-        bars = _backtest_bars(db, symbol, end=end)
+        bars = frozen_bars if frozen_bars is not None else _backtest_bars(db, symbol, end=end)
+        bars, invalid, warnings = normalize_bars(bars, end=end)
+        if invalid:
+            raise ValueError("；".join(warnings))
+        item["warnings"].extend(warnings)
+        frame = _frame(symbol, bars)
     except ValueError as exc:
         item["error"] = str(exc)
         return item
@@ -720,7 +988,6 @@ def _one(
         logger.warning("回测日线失败 %s: %s", symbol, exc)
         item["error"] = "日线没有取到"
         return item
-    frame = _frame(symbol, bars)
     if frame.empty or "date" not in frame.columns:
         item["error"] = "全市场数据库中没有该标的日线，请先回填数据" if _uses_market_store(symbol) else "日线不足，没有重跑"
         return item
@@ -736,41 +1003,30 @@ def _one(
     import akquant as aq
 
     try:
-        kwargs = {
-            "data": frame,
-            "strategy": type("BookStrategy", (_Strategy,), {"risk_base": float(risk_base)}) if risk_base else _Strategy,
-            "initial_cash": cash,
-            "symbols": symbol,
-            "history_depth": 140,
-            "show_progress": False,
-        }
-        if market == "cn":
-            # 模板给出过户费、滑点、T+1 和一手 100 股；佣金买卖都收、没有最低收费，
-            # 印花税只在卖出收，ETF 不收。
-            kwargs["broker_profile"] = "cn_stock_t1_low_fee"
-            kwargs.update(
-                commission_rate=_CN_COMMISSION,
-                min_commission=0.0,
-                stamp_tax_rate=0.0 if is_etf(symbol) else _CN_STAMP_TAX,
-            )
-        else:
-            kwargs.update(
-                commission_rate=0.0005,
-                min_commission=1.0,
-                lot_size=1,
-                t_plus_one=False,
-                slippage={"type": "percent", "value": _US_SLIPPAGE},
-            )
+        strategy_class = type("ConfiguredBookStrategy", (_Strategy,), {
+            "risk_base": float(risk_base or 0), "signal_execution": options.execution,
+        })
+        strategy = strategy_class()
+        kwargs = {"data": frame, "strategy": strategy, **_engine_kwargs(market, symbol, cash, options)}
         if start is not None:
             kwargs["start_time"] = start.isoformat()
         if end is not None:
             kwargs["end_time"] = end.isoformat()
         result = aq.run_backtest(**kwargs)
+        hold_class = type("ConfiguredHoldStrategy", (_HoldStrategy,), {"signal_execution": options.execution})
+        hold_result = aq.run_backtest(**{**kwargs, "strategy": hold_class()})
+        item["hold_curve"] = _result_curve(hold_result, start, end, market)
+        hold_orders = hold_result.orders_df
+        if hold_orders is not None and not hold_orders.empty:
+            failed = sum(str(value).rsplit(".", 1)[-1].lower() == "rejected" for value in hold_orders["status"])
+            if failed:
+                item["warnings"].append(f"买入不动基准有 {failed} 笔拒单，后续按已知收盘价重试，未假造首日成交")
     except Exception as exc:
         logger.warning("AKQuant 失败 %s: %s", symbol, exc)
         item["error"] = "回测没有跑完"
         return item
     metrics = result.metrics
+    item["total_fees"] = _round(_metric(metrics, "total_commission"), 2)
     item["return_pct"] = _metric(metrics, "total_return_pct")
     item["max_drawdown_pct"] = _metric(metrics, "max_drawdown_pct")
     item["closed_trades"] = int(_metric(metrics, "closed_trade_count") or 0)
@@ -786,12 +1042,26 @@ def _one(
             item["rule"] = RULE_NAME.get(rule, rule)
     if not item["rule"]:
         item["rule"] = "没有触发"
-    item["trades"] = _trade_rows(symbol, result, bars, mood or {})
     try:
-        item["curve"] = {str(stamp)[:10]: float(value) for stamp, value in result.equity_curve.items()}
-        item["cycles"] = _cycle_rows(result, frame)
+        item["trades"] = _trade_rows(symbol, result, bars, mood or {}, execution=options.execution, fills=strategy.fill_log)
+        item["curve"] = _result_curve(result, start, end, market)
+        item["cycles"] = _cycle_rows(result, frame, execution=options.execution, fills=strategy.fill_log)
+        rows = _compare_row("", "", list(item["curve"].values()), cash, options.risk_free_rate_pct)
+        if item["curve"]:
+            item["end_value"] = round(list(item["curve"].values())[-1], 2)
+            item["pnl"] = round(item["end_value"] - cash, 2)
+            item["return_pct"] = rows["return_pct"]
+            item["max_drawdown_pct"] = rows["max_drawdown_pct"]
+        if orders is not None and not orders.empty and "status" in orders.columns:
+            rejected = sum(str(value).lower() == "rejected" for value in orders["status"])
+            pending = sum(str(value).lower() in {"new", "partially_filled", "accepted"} for value in orders["status"])
+            if rejected:
+                item["warnings"].append(f"{rejected} 笔订单被撮合器拒绝，未按虚拟成交计收益")
+            if pending:
+                item["warnings"].append(f"区间结束有 {pending} 笔未完成订单，未假设期末成交")
     except Exception as exc:
         logger.warning("回测统计失败 %s: %s", symbol, exc)
+        item["error"] = "回测统计没有完成，不能作为完整收益比较"
     return item
 
 
@@ -805,31 +1075,27 @@ def _primary_rule(tag: str) -> str:
     return ""
 
 
-def _cycle_rows(result, frame: pd.DataFrame) -> list[dict]:
+def _cycle_rows(
+    result, frame: pd.DataFrame, *, execution: str = "next_open", fills: list[dict] | None = None
+) -> list[dict]:
     """One row per flat-to-flat round, with its risk (1R), result in R, and how far price went
     against and for it while held. Excursions are measured from the first entry price, so adding
     to a winner does not move the reference."""
-    orders = getattr(result, "orders_df", None)
-    if orders is None or orders.empty:
-        return []
+    market = market_of(str(frame["symbol"].iloc[0])) if not frame.empty else "us"
     days = [str(day)[:10] for day in frame["date"]]
     bars = [
         {"h": float(high), "l": float(low), "c": float(close)}
         for high, low, close in zip(frame["high"], frame["low"], frame["close"])
     ]
-    fills = []
-    for order in orders.sort_values("created_at").itertuples(index=False):
-        qty = float(getattr(order, "filled_quantity", 0) or 0)
-        if qty <= 0:
-            continue
-        fills.append((_trade_day(order.created_at), str(order.side).lower(), qty, float(order.avg_price), str(order.tag or "")))
+    events = _fill_events(result, fills, market)
     cycles: list[dict] = []
     held = 0.0
     current = None
-    for day, side, qty, price, tag in fills:
+    for event in events:
+        day, side, qty, price, tag = event["day"], event["side"], event["quantity"], event["price"], event["tag"]
         if side == "buy":
             if held <= 1e-6:
-                current = {"start": day, "end": "", "rule": _primary_rule(tag), "entry": price}
+                current = {"start": day, "signal": event["signal"], "end": "", "rule": _primary_rule(tag), "entry": price}
                 cycles.append(current)
             held += qty
         elif current:
@@ -841,7 +1107,7 @@ def _cycle_rows(result, frame: pd.DataFrame) -> list[dict]:
     trades = getattr(result, "trades_df", None)
     lots = [] if trades is None or trades.empty else [
         (
-            _trade_day(row.entry_time),
+            _trade_day(row.entry_time, market),
             float(row.pnl or 0),
             float(row.commission or 0),
             float(row.net_pnl or 0),
@@ -856,15 +1122,18 @@ def _cycle_rows(result, frame: pd.DataFrame) -> list[dict]:
             continue
         first = days.index(cycle["start"])
         last = bisect.bisect_right(days, cycle["end"]) - 1
-        # 和引擎一样：用买入当天为止的最近 141 根算 ATR。
-        atrs = wilder_atr(bars[max(0, first - 140) : first + 1])
+        signal_index = bisect.bisect_right(days, cycle["signal"]) - 1
+        if signal_index < 0:
+            continue
+        atrs = wilder_atr(bars[max(0, signal_index - HISTORY_DEPTH + 1) : signal_index + 1])
         distance = _stop_multiple(cycle["rule"]) * (atrs[-1] if atrs else 0.0)
         if distance <= 0 or last <= first:
             continue
         mine = [lot for lot in lots if cycle["start"] <= lot[0] <= cycle["end"]]
         net = sum(lot[3] for lot in mine)
-        # 买入是当天收盘成交，所以从下一根开始看；清仓那天的盘中也算在持有期内。
-        span = bars[first + 1 : last + 1]
+        span = bars[first:last] if execution == "next_open" else bars[first + 1 : last + 1]
+        if not span:
+            continue
         rows.append(
             {
                 "rule": cycle["rule"],
@@ -949,22 +1218,8 @@ def _carried(days: list[str], curve: dict[str, float], start: float) -> list[flo
     return values
 
 
-def _hold_curve(closes: dict[str, float], stake: float, lot: int) -> dict[str, float]:
-    """Buy whole lots at the first close in the range and never sell. Fees are not charged."""
-    curve: dict[str, float] = {}
-    shares = None
-    spare = stake
-    for day in sorted(closes):
-        price = closes[day]
-        if shares is None:
-            shares = int(_spendable(stake) / price / lot) * lot if price > 0 else 0
-            spare = stake - shares * price
-        curve[day] = spare + shares * price
-    return curve
-
-
-def _compare_row(label: str, note: str, values: list[float], start: float) -> dict:
-    """End value, Sharpe (risk-free rate taken as 0, daily × √252), worst drawdown and Calmar."""
+def _compare_row(label: str, note: str, values: list[float], start: float, risk_free_rate_pct: float = 0.0) -> dict:
+    """Marked-to-market returns, explicit same-currency risk-free reference and drawdown."""
     row = {
         "label": label,
         "note": note,
@@ -981,6 +1236,7 @@ def _compare_row(label: str, note: str, values: list[float], start: float) -> di
     series = [start, *values]
     moves = [after / before - 1 for before, after in zip(series, series[1:]) if before > 0]
     average = sum(moves) / len(moves)
+    daily_reference = (1 + risk_free_rate_pct / 100) ** (1 / 252) - 1
     spread = (sum((move - average) ** 2 for move in moves) / (len(moves) - 1)) ** 0.5
     peak = series[0]
     deepest = 0.0
@@ -993,7 +1249,7 @@ def _compare_row(label: str, note: str, values: list[float], start: float) -> di
         pnl=round(values[-1] - start, 2),
         return_pct=round((values[-1] / start - 1) * 100, 2),
         annual_pct=round(annual * 100, 2),
-        sharpe=round(average / spread * 252**0.5, 2) if spread > 0 else None,
+        sharpe=round((average - daily_reference) / spread * 252**0.5, 2) if spread > 0 else None,
         max_drawdown_pct=round(deepest * 100, 2),
         calmar=round(annual / deepest, 2) if deepest > 0 else None,
     )
@@ -1006,7 +1262,7 @@ def _metric(metrics, name: str):
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number:
+    if not math.isfinite(number):
         return None
     return number
 
@@ -1016,7 +1272,7 @@ def _round(value, digits: int):
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if number != number:
+    if not math.isfinite(number):
         return None
     return round(number, digits)
 
@@ -1043,7 +1299,7 @@ def _mood(db: Session, market: str, start: date | None, end: date | None) -> dic
 
 
 def _context(bars: list[dict], signal: str, mood: dict) -> dict:
-    prefix = [bar for bar in bars if bar["d"] <= signal]
+    prefix = [{**bar, "dol": bar.get("dol", bar["c"] * bar["v"])} for bar in bars if bar["d"] <= signal][-HISTORY_DEPTH:]
     measured = _measure(prefix, None) if len(prefix) >= 21 else None
     stats = measured or {}
     tone = mood.get(signal) or {}
@@ -1061,29 +1317,29 @@ def _context(bars: list[dict], signal: str, mood: dict) -> dict:
 
 
 def _trade_moment(value) -> datetime | None:
-    text = str(value or "").strip()
+    text = str(value if value is not None else "").strip()
     if not text or text.lower() in {"nan", "nat", "none"}:
         return None
-    if text[0].isdigit() and "-" not in text[:10]:
-        try:
-            stamp = int(float(text))
-        except ValueError:
-            stamp = 0
-        if stamp > 10**14:
-            return datetime.fromtimestamp(stamp / 1_000_000_000, timezone.utc)
+    try:
+        if text[0].isdigit() and "-" not in text[:10]:
+            stamp = int(text)
+            moment = pd.Timestamp(stamp, unit="ns", tz="UTC") if stamp > 10**14 else pd.NaT
+        else:
+            moment = pd.Timestamp(value)
+        if pd.isna(moment):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.tz_localize("UTC")
+        return moment.to_pydatetime(warn=False)
+    except (ValueError, TypeError, OverflowError):
         return None
-    cleaned = text.replace("T", " ")[:19]
-    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(cleaned[: len(datetime.now().strftime(pattern))], pattern).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
 
 
-def _trade_day(value) -> str:
+def _trade_day(value, market: str | None = None) -> str:
     moment = _trade_moment(value)
     if moment is not None:
+        if market in MARKET_TIMEZONES:
+            moment = moment.astimezone(ZoneInfo(MARKET_TIMEZONES[market]))
         return moment.date().isoformat()
     text = str(value or "").strip()
     return "" if not text or text.lower() in {"nan", "nat", "none"} else text[:10]
@@ -1096,9 +1352,41 @@ def _trade_clock(value) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _fill_events(result, fills: list[dict] | None, market: str) -> list[dict]:
+    events = []
+    if fills:
+        for record in sorted(fills, key=lambda record: record["timestamp"]):
+            events.append({
+                "day": _trade_day(record["timestamp"], market),
+                "signal": _trade_day(record["signal_timestamp"], market),
+                "side": record["side"],
+                "quantity": record["quantity"],
+                "price": record["price"],
+                "tag": record["tag"],
+            })
+        return events
+    orders = getattr(result, "orders_df", None)
+    if orders is None or orders.empty:
+        return []
+    sort_key = "updated_at" if "updated_at" in orders.columns else "created_at"
+    for order in orders.sort_values(sort_key).itertuples(index=False):
+        quantity = float(getattr(order, "filled_quantity", 0) or 0)
+        if quantity <= 0:
+            continue
+        events.append({
+            "day": _trade_day(getattr(order, "updated_at", order.created_at), market),
+            "signal": _trade_day(order.created_at, market),
+            "side": str(order.side).lower(),
+            "quantity": quantity,
+            "price": float(order.avg_price),
+            "tag": str(order.tag or ""),
+        })
+    return events
+
+
 def _signal_rules(bars: list[dict], signal: str, symbol: str) -> list[dict]:
     """The buy rules ready on the signal day, with each hard/aux condition's pass-fail."""
-    prefix = [bar for bar in bars if bar["d"] <= signal]
+    prefix = [bar for bar in bars if bar["d"] <= signal][-HISTORY_DEPTH:]
     if len(prefix) < 25:
         return []
     closes = [bar["c"] for bar in prefix]
@@ -1116,19 +1404,31 @@ def _signal_rules(bars: list[dict], signal: str, symbol: str) -> list[dict]:
     ]
 
 
-def _trade_rows(symbol: str, result, bars: list[dict], mood: dict) -> list[dict]:
+def _trade_rows(
+    symbol: str, result, bars: list[dict], mood: dict, *, execution: str = "next_open", fills: list[dict] | None = None
+) -> list[dict]:
     frame = getattr(result, "trades_df", None)
     if frame is None or getattr(frame, "empty", True):
         return []
     rows = []
+    market = market_of(symbol)
+    events = _fill_events(result, fills, market)
+    dates = [bar["d"] for bar in bars]
     for trade in frame.itertuples(index=False):
-        fill = _trade_day(trade.entry_time)
-        # 信号当天收盘成交，信号日就是成交日。
-        signal = fill if any(bar["d"] == fill for bar in bars) else ""
+        fill = _trade_day(trade.entry_time, market)
+        exit_day = _trade_day(getattr(trade, "exit_time", None), market)
+        entry_tag = str(getattr(trade, "entry_tag", "") or "")
+        exit_tag = str(getattr(trade, "exit_tag", "") or "")
+        buy = next((event for event in events if event["side"] == "buy" and event["day"] == fill and event["tag"] == entry_tag), None)
+        sell = next((event for event in events if event["side"] == "sell" and event["day"] == exit_day and event["tag"] == exit_tag), None)
+        previous = bisect.bisect_left(dates, fill) - 1
+        previous_exit = bisect.bisect_left(dates, exit_day) - 1
+        signal = buy["signal"] if buy else (fill if execution == "current_close" else dates[previous] if previous >= 0 else "")
+        exit_signal = sell["signal"] if sell else (exit_day if execution == "current_close" else dates[previous_exit] if previous_exit >= 0 else "")
         row = {
             "symbol": symbol,
             "entry": fill,
-            "exit": _trade_day(getattr(trade, "exit_time", None)),
+            "exit": exit_day,
             "entry_at": _trade_clock(trade.entry_time),
             "exit_at": _trade_clock(getattr(trade, "exit_time", None)),
             "entry_price": _round(getattr(trade, "entry_price", None), 4),
@@ -1137,8 +1437,9 @@ def _trade_rows(symbol: str, result, bars: list[dict], mood: dict) -> list[dict]
             "commission": _round(getattr(trade, "commission", None), 2),
             "pnl": _round(getattr(trade, "net_pnl", None), 2),
             "signal": signal,
-            "rule": str(getattr(trade, "entry_tag", "") or ""),
-            "exit_rule": str(getattr(trade, "exit_tag", "") or ""),
+            "exit_signal": exit_signal,
+            "rule": entry_tag,
+            "exit_rule": exit_tag,
             "return_pct": _round(getattr(trade, "return_pct", None), 2),
             "held": int(getattr(trade, "duration_bars", 0) or 0),
         }
@@ -1150,46 +1451,64 @@ def _trade_rows(symbol: str, result, bars: list[dict], mood: dict) -> list[dict]
 
 
 def run_book_backtest(
-    db: Session, market: str, start: date | None = None, end: date | None = None
+    db: Session, market: str, start: date | None = None, end: date | None = None,
+    *, options: BacktestOptions | None = None, snapshot: BacktestSnapshot | None = None,
+    use_cache: bool = True, include_index: bool = True,
 ) -> dict:
-    from app.services.review import SLEEVE_LABEL, SLEEVE_PCT, sleeve_choices, sleeve_of
+    from app.services.review import SLEEVE_LABEL, SLEEVE_PCT
 
+    options = options or BacktestOptions()
+    snapshot = snapshot or freeze_backtest_data(db, market, start, end, include_index=include_index)
+    if market != snapshot.market:
+        raise ValueError("冻结数据与回测市场不一致")
+    start = start or snapshot.start
+    end = min(end, snapshot.end) if end else snapshot.end
+    if start and start > end:
+        raise ValueError("所选开始日期晚于最近已收盘交易日")
     now = time.time()
-    symbols = _symbols(db, market)
+    symbols = snapshot.symbols
     even_split = len(symbols) < 4
-    chosen = sleeve_choices(db, get_settings().default_portfolio_id)
-    sleeves = ["even"] * len(symbols) if even_split else [sleeve_of(symbol, chosen) for symbol in symbols]
-    total = _MARKET_CASH.get(market, CASH)
+    sleeves = snapshot.sleeves
+    total = snapshot.total
     key = (
         f"{market}|{total}|{start.isoformat() if start else ''}|{end.isoformat() if end else ''}"
-        f"|{','.join(f'{symbol}={sleeve}' for symbol, sleeve in zip(symbols, sleeves))}"
-        f"|{data_version(db, market, [symbol for symbol in symbols if _uses_market_store(symbol)])}"
+        f"|v2|{snapshot.data_version}|{options.execution}|{options.risk_free_rate_pct}|{options.slippage_multiplier}|{include_index}"
     )
     cached = _cache.get(key)
-    if cached and now - cached[0] < _CACHE_SECONDS:
+    if use_cache and cached and now - cached[0] < _CACHE_SECONDS:
         return cached[1]
-    names = {
-        row.symbol: row.name
-        for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(symbols)).all()
-    } if symbols else {}
+    names = snapshot.names
     profile = (
-        f"买卖佣金各 {_CN_COMMISSION * 100:.2f}%（没有最低收费），卖出印花税 {_CN_STAMP_TAX * 100:.2f}%（ETF 不收），另有过户费、滑点 0.01%，T+1，一手 100 股"
+        f"买卖佣金各 {_CN_COMMISSION * 100:.2f}%（没有最低收费），卖出印花税 {_CN_STAMP_TAX * 100:.2f}%（ETF 不收），过户费 0.0005%，滑点 {0.01 * options.slippage_multiplier:g}%，T+1，一手 100 股，单日成交量上限 5%"
         if market == "cn"
-        else f"佣金 0.05%，每笔成交滑点 {_US_SLIPPAGE * 100:.2f}%，没有印花税，可以当日买卖"
+        else f"佣金 0.05%（每笔最低 1），每笔成交滑点 {_US_SLIPPAGE * 100 * options.slippage_multiplier:g}%，没有印花税，可以当日买卖，单日成交量上限 5%"
     )
     mood = _mood(db, market, start, end) if symbols else {}
-    if even_split:
-        each = int(total * _EVEN_SHARE * 100) // max(len(symbols), 1) / 100
-        stakes = [each] * len(symbols)
-    else:
-        stakes = _stakes(sleeves, total)
+    stakes = snapshot.stakes
     items = []
+    coverage = []
+    warnings = []
+    if snapshot.requested_end and snapshot.requested_end > snapshot.end:
+        warnings.append(f"结束日已截到最近已完成交易日 {snapshot.end.isoformat()}，不使用未收盘或未来日线")
     for symbol, sleeve, stake in zip(symbols, sleeves, stakes):
-        item = _one(db, symbol, names.get(symbol), market, start, end, stake, mood, risk_base=total)
+        quality = coverage_row(snapshot, symbol, start, end)
+        item = _one(
+            db, symbol, names.get(symbol), market, start, end, stake, mood, risk_base=total,
+            options=options,
+            frozen_bars=[bar for bar in snapshot.histories.get(symbol, []) if bar["d"] <= end.isoformat()],
+            source_error=snapshot.errors.get(symbol, ""),
+        )
+        quality["error"] = quality["error"] or item.get("error", "")
+        quality["warnings"].extend(item.pop("warnings", []))
+        quality["complete"] = quality["complete"] and not quality["error"]
+        coverage.append(quality)
+        warnings.extend(f"{symbol}：{message}" for message in quality["warnings"])
+        if quality["error"]:
+            warnings.append(f"{symbol}：{quality['error']}")
         item["sleeve"] = "平分" if even_split else SLEEVE_LABEL[sleeve]
         items.append(item)
     # 不分给任何标的的那部分（至少 20%）全程是现金，不赚不亏。
-    idle = round(total - sum(stakes), 2)
+    idle = snapshot.idle
     counts = {name: sleeves.count(name) for name in SLEEVE_PCT}
     if even_split:
         split = (
@@ -1203,14 +1522,15 @@ def run_book_backtest(
             if counts[name]
         )
     ran = [item for item in items if item.get("end_value") is not None]
+    complete = bool(items) and len(ran) == len(items) and all(row["complete"] for row in coverage)
     end_value = None
     pnl = None
     return_pct = None
-    if items:
+    if complete:
         end_value = round(
             idle
             + sum(
-                float(item["end_value"]) if item.get("end_value") is not None else float(item["cash"])
+                float(item["end_value"])
                 for item in items
             ),
             2,
@@ -1219,25 +1539,26 @@ def run_book_backtest(
         return_pct = round(pnl / total * 100, 2)
 
     # ---- 对照：同一批标的买入不动、指数买入不动 ----
-    lot = 100 if market == "cn" else 1
     curves = [item.pop("curve") for item in items]
-    closes = [item.pop("closes") for item in items]
+    for item in items:
+        item.pop("closes")
+    hold_curves = [item.pop("hold_curve", {}) for item in items]
     cycles = [cycle for item in items for cycle in item.pop("cycles")]
-    index_closes: dict[str, float] = {}
-    if market == "us" and symbols:
-        try:
-            index_closes = {
-                str(bar["d"])[:10]: float(bar["c"])
-                for bar in _backtest_bars(db, _US_INDEX)
-                if bar.get("c")
-                and (start is None or str(bar["d"])[:10] >= start.isoformat())
-                and (end is None or str(bar["d"])[:10] <= end.isoformat())
-            }
-        except Exception as exc:
-            logger.warning("基准日线失败 %s: %s", _US_INDEX, exc)
-    days = sorted({day for series in closes for day in series})
+    try:
+        days = session_days(market, start, end) if start else []
+    except ValueError as exception:
+        days = []
+        complete = False
+        warnings.append(str(exception))
+    if complete and not all(set(days).issubset(curve) for curve in [*curves, *hold_curves]):
+        complete = False
+        warnings.append("策略或基准净值序列不完整，未以前值掩盖缺失的回测结果")
+    if not complete:
+        end_value = pnl = return_pct = None
+        if items:
+            warnings.append("存在日线、预热或计算缺口，总组合指标不可比较；未把失败标的的本金伪装成现金")
     compare = []
-    if len(days) >= 2:
+    if complete and len(days) >= 2:
         invested = total - idle
         cash_note = f"留 {idle:,.0f} 现金不动"
 
@@ -1245,23 +1566,27 @@ def run_book_backtest(
             columns = [_carried(days, series, stake) for series, stake in zip(series_list, stakes)]
             return [idle + sum(column[i] for column in columns) for i in range(len(days))]
 
-        compare.append(_compare_row("按规则买卖", f"本页的回测结果，{cash_note}", book(curves), total))
+        compare.append(_compare_row("按规则买卖", f"本页的回测结果，{cash_note}", book(curves), total, options.risk_free_rate_pct))
         compare.append(
             _compare_row(
                 "同一批标的买入不动",
-                f"每只用同样的本金，在区间第一天收盘买入后不再动，{cash_note}，不计手续费",
-                book([_hold_curve(series, stake, lot) for series, stake in zip(closes, stakes)]),
+                f"每只同样本金，首评价日收盘提交买单，按所选口径成交后不再动；同撮合器、佣金税费、滑点、成交量限制，{cash_note}",
+                book(hold_curves),
                 total,
+                options.risk_free_rate_pct,
             )
         )
-        if index_closes:
-            held = _carried(days, _hold_curve(index_closes, invested, 1), invested)
+        held = _index_hold_curve(snapshot, start, end, invested, options, days) if include_index else {}
+        if include_index and market == "us" and not held:
+            warnings.append(f"{_US_INDEX} 对照日线、预热或撮合结果不完整，未展示该基准，不以零收益替代")
+        if held:
             compare.append(
                 _compare_row(
                     f"{_US_INDEX} 买入不动",
-                    f"用 {invested:,.0f} 在区间第一天收盘买入标普 500 ETF 后不再动，{cash_note}，不计手续费",
-                    [idle + value for value in held],
+                    f"用 {invested:,.0f} 提交标普500 ETF 买单，按所选口径成交；同佣金、滑点与成交量限制，{cash_note}",
+                    [idle + held[day] for day in days],
                     total,
+                    options.risk_free_rate_pct,
                 )
             )
     rule_stats, excursions = _rule_tables(cycles)
@@ -1274,6 +1599,8 @@ def run_book_backtest(
         "commission": fees,
         "net": net,
         "share_pct": round(fees / (net + fees) * 100, 1) if net + fees > 0 else None,
+        "total_fees": round(sum(item["total_fees"] for item in items), 2)
+        if complete and all(item.get("total_fees") is not None for item in items) else None,
     }
     if start and end:
         span = f"{start.isoformat()} 至 {end.isoformat()}"
@@ -1286,6 +1613,18 @@ def run_book_backtest(
     payload = {
         "engine": "AKQuant",
         "market": market,
+        "currency": MARKET_CURRENCIES.get(market, "USD"),
+        "execution": options.execution,
+        "risk_free_rate_pct": options.risk_free_rate_pct,
+        "slippage_multiplier": options.slippage_multiplier,
+        "warmup_bars": WARMUP_BARS,
+        "data_version": snapshot.data_version,
+        "complete": complete,
+        "coverage": coverage,
+        "warnings": list(dict.fromkeys(warnings)),
+        "closed_cycles": len(cycles),
+        "requested_start": snapshot.requested_start,
+        "requested_end": snapshot.requested_end,
         "profile": profile,
         "cash": total,
         "idle_cash": idle,
@@ -1293,8 +1632,9 @@ def run_book_backtest(
         "end": end,
         "note": (
             f"{span}。仅回测持仓与已清仓标的，不加入观察名单。普通股票日线直接读取全市场数据库，ETF 沿用原日线数据源。总资金 {total:,.0f}。{split}；剩下 {idle:,.0f} 留作现金不动"
-            + (f"，{len(items) - len(ran)} 只没有跑成，那部分本金按没动计算" if items and len(ran) < len(items) else "")
-            + "。硬条件必须全中，辅助条件按各自门槛。同日共振按「收缩突破 > 均线交叉 > RSI超卖 > 超跌反弹」取主导规则。收盘满足信号，当天按收盘价买入或卖出。1R 是该规则的 ATR 止损距离，止损锚定首笔入场价。均线交叉和收缩突破分三批买，收盘高于均价且比上一批再高 0.25 倍 ATR 就加一批；另外两套一次买入，股数按「打到止损时亏损不超过总本金 1%」封顶。吊灯止盈与反转触及 MA20 全天候生效；只有趋势规则做 +1.5R / +2.5R 各减 1/3，尾仓交给 ATR 吊灯。时间止损 15/20 日（浮盈达 1.5 倍 ATR 豁免）与 10/8 日无条件。清仓后暂停 5 个交易日。这列数字不进累计盈亏。"
+            + (f"，{len(items) - len(ran)} 只未跑成，组合指标不作完整收益展示" if items and len(ran) < len(items) else "")
+            + ("。收盘生成信号，下一根已收盘日线的开盘价撮合，不保证成交" if options.execution == "next_open" else "。旧口径对照：收盘生成信号、当天收盘撮合，可能过于乐观")
+            + f"。预热 {WARMUP_BARS} 根不交易、不计入所选评价期；ATR 锁定信号日，止损锚定真实首笔成交价。四条规则和优先顺序固定，清仓成交后暂停5个交易日。无风险年化参考 {options.risk_free_rate_pct:g}%（用户设定同币种口径，不是自动读取美债）。股票池与资金分配在运行时冻结，各标的资金独立，不共用闲置资金。日线时间戳不是分钟成交时间；未单独建立分红/拆股流水，不能保证ETF含息总回报。税费采用当前统一假设，并非历史逐日税率。港股费用及整手单位仍沿用原有假设，需另行校准。结果不进累计盈亏。"
         ),
         "end_value": end_value,
         "pnl": pnl,
@@ -1305,5 +1645,33 @@ def run_book_backtest(
         "cost": cost,
         "items": items,
     }
-    _cache[key] = (time.time(), payload)
+    if use_cache:
+        if len(_cache) >= 64:
+            _cache.clear()
+        _cache[key] = (time.time(), payload)
     return payload
+
+
+def _index_hold_curve(
+    snapshot: BacktestSnapshot, start: date | None, end: date, cash: float,
+    options: BacktestOptions, days: list[str],
+) -> dict[str, float]:
+    if snapshot.market != "us" or not snapshot.index_bars or start is None:
+        return {}
+    dates = [bar["d"] for bar in snapshot.index_bars]
+    if sum(day < start.isoformat() for day in dates) < WARMUP_BARS or not set(days).issubset(dates):
+        return {}
+    try:
+        import akquant as aq
+
+        strategy = type("IndexHoldStrategy", (_HoldStrategy,), {"signal_execution": options.execution})()
+        result = aq.run_backtest(
+            data=_frame(_US_INDEX, snapshot.index_bars), strategy=strategy,
+            start_time=start.isoformat(), end_time=end.isoformat(),
+            **_engine_kwargs("us", _US_INDEX, cash, options),
+        )
+        curve = _result_curve(result, start, end, "us")
+        return curve if set(days).issubset(curve) else {}
+    except Exception as exception:
+        logger.warning("基准买入不动失败 %s: %s", _US_INDEX, exception)
+        return {}

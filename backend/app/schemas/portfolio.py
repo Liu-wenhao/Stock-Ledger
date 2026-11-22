@@ -905,6 +905,7 @@ class BacktestTrade(BaseModel):
     commission: float | None = None
     pnl: float | None = None
     signal: str = ""
+    exit_signal: str = ""
     rule: str = ""
     exit_rule: str = ""
     return_pct: float | None = None
@@ -929,6 +930,7 @@ class BacktestSymbol(BaseModel):
     closed_trades: int = 0
     win_rate: float | None = None
     end_value: float | None = None
+    total_fees: float | None = None
     cash: float = 0
     sleeve: str = ""
     pnl: float | None = None
@@ -963,7 +965,7 @@ class BacktestCandlesResponse(BaseModel):
 
 
 class BacktestCompareRow(BaseModel):
-    """The strategy or a buy-and-hold line. Sharpe takes the risk-free rate as 0."""
+    """Net comparison using the requested same-currency risk-free reference."""
 
     label: str
     note: str = ""
@@ -1014,11 +1016,40 @@ class BacktestCost(BaseModel):
     commission: float = 0
     net: float = 0
     share_pct: float | None = None
+    total_fees: float | None = None
+
+
+class BacktestCoverage(BaseModel):
+    symbol: str
+    name: str | None = None
+    source: str
+    available_start: date | None = None
+    available_end: date | None = None
+    bars: int = 0
+    window_bars: int = 0
+    warmup_bars: int = 0
+    missing_sessions: int = 0
+    invalid_bars: int = 0
+    complete: bool = False
+    error: str = ""
+    warnings: list[str] = Field(default_factory=list)
 
 
 class BacktestResponse(BaseModel):
     engine: str = "AKQuant"
     market: str
+    currency: str = "USD"
+    execution: Literal["next_open", "current_close"] = "next_open"
+    risk_free_rate_pct: float = 0
+    slippage_multiplier: float = 1
+    warmup_bars: int = 120
+    data_version: str = ""
+    complete: bool = False
+    closed_cycles: int = 0
+    requested_start: date | None = None
+    requested_end: date | None = None
+    coverage: list[BacktestCoverage] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     profile: str = ""
     cash: float = 30000
     idle_cash: float = 0
@@ -1033,3 +1064,79 @@ class BacktestResponse(BaseModel):
     excursions: list[BacktestExcursion] = Field(default_factory=list)
     cost: BacktestCost | None = None
     items: list[BacktestSymbol] = Field(default_factory=list)
+
+
+class BacktestValidationSettings(BaseModel):
+    train_sessions: int = 252
+    test_sessions: int = 63
+    holdout_sessions: int = 63
+    min_closed_cycles: int = 20
+    min_fold_cycles: int = 5
+    min_holdout_cycles: int = 5
+    risk_free_rate_pct: float = 0
+    execution: Literal["next_open"] = "next_open"
+    warmup_bars: int = 120
+    max_folds: int = 16
+
+
+class BacktestValidationMetrics(BaseModel):
+    complete: bool = False
+    return_pct: float | None = None
+    baseline_return_pct: float | None = None
+    excess_return_pct: float | None = None
+    max_drawdown_pct: float | None = None
+    baseline_drawdown_pct: float | None = None
+    sharpe: float | None = None
+    calmar: float | None = None
+    closed_cycles: int = 0
+    closed_trades: int = 0
+    fees: float | None = None
+    rule_stats: list[BacktestRuleStat] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class BacktestValidationFold(BaseModel):
+    index: int
+    train_start: date
+    train_end: date
+    test_start: date
+    test_end: date
+    training: BacktestValidationMetrics
+    test: BacktestValidationMetrics
+    stress: BacktestValidationMetrics
+
+
+class BacktestValidationHoldout(BaseModel):
+    start: date
+    end: date
+    test: BacktestValidationMetrics
+    stress: BacktestValidationMetrics
+
+
+class BacktestValidationSummary(BaseModel):
+    status: Literal["insufficient", "needs_review", "consistent"] = "insufficient"
+    reasons: list[str] = Field(default_factory=list)
+    total_folds: int = 0
+    positive_folds: int = 0
+    positive_ratio_pct: float | None = None
+    validation_cycles: int = 0
+    median_excess_pct: float | None = None
+    worst_drawdown_pct: float | None = None
+
+
+class BacktestValidationResponse(BaseModel):
+    engine: str = "AKQuant"
+    market: str
+    currency: str
+    mode: Literal["fixed_rules_walk_forward"] = "fixed_rules_walk_forward"
+    start: date | None = None
+    end: date | None = None
+    data_version: str
+    settings: BacktestValidationSettings
+    note: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    coverage: list[BacktestCoverage] = Field(default_factory=list)
+    folds: list[BacktestValidationFold] = Field(default_factory=list)
+    holdout: BacktestValidationHoldout | None = None
+    summary: BacktestValidationSummary

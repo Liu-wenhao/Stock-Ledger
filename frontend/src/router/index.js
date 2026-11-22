@@ -1,12 +1,20 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import PortfolioLayout from '@/views/PortfolioLayout.vue'
+import { useAuthStore } from '@/stores/auth'
+import { safeReturnPath } from '@/utils/navigation'
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
     {
+      path: '/login',
+      name: 'login',
+      component: () => import('@/views/LoginView.vue'),
+    },
+    {
       path: '/',
       component: PortfolioLayout,
+      meta: { requiresAuth: true },
       redirect: '/overview',
       children: [
         {
@@ -50,7 +58,17 @@ const router = createRouter({
         },
       ],
     },
+    { path: '/:pathMatch(.*)*', redirect: '/overview' },
   ],
+})
+
+router.beforeEach(async (to) => {
+  const auth = useAuthStore()
+  await auth.checkSession({ force: true })
+  if (to.meta.requiresAuth && !auth.authenticated) {
+    return { name: 'login', query: { redirect: safeReturnPath(to.fullPath) } }
+  }
+  if (to.name === 'login' && auth.authenticated) return safeReturnPath(to.query.redirect)
 })
 
 export default router

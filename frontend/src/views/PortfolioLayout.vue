@@ -1,23 +1,31 @@
 <script setup>
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { message } from 'ant-design-vue'
+import { MenuOutlined } from '@ant-design/icons-vue'
 import SummaryCards from '@/components/SummaryCards.vue'
 import { usePortfolioStore } from '@/stores/portfolio'
+import { useAuthStore } from '@/stores/auth'
 import { useTheme } from '@/composables/useTheme'
 import { refreshMarket } from '@/api/portfolio'
 import { isCnLunch, isMarketOpen } from '@/utils/marketHours'
 
 const store = usePortfolioStore()
+const auth = useAuthStore()
 const { isDark, toggleTheme } = useTheme()
 const route = useRoute()
-const menuRef = ref(null)
+const router = useRouter()
+const logoutBusy = ref(false)
+const mobileMenuOpen = ref(false)
 const refreshVersion = ref(0)
 const QUOTE_REFRESH_MS = 10_000
 let quoteTimer
+let menuBreakpoint
 let quotePollBusy = false
+let active = true
 
 async function pollQuotes() {
-  if (quotePollBusy) return
+  if (quotePollBusy || !active || !auth.authenticated) return
   if (!isMarketOpen(store.market)) {
     if (store.market === 'cn' && isCnLunch()) store.bumpQuoteTick()
     return
@@ -25,8 +33,9 @@ async function pollQuotes() {
   quotePollBusy = true
   try {
     await refreshMarket(true)
+    if (!active || !auth.authenticated) return
     await store.loadSummary({ silent: true })
-    store.bumpQuoteTick()
+    if (active && auth.authenticated) store.bumpQuoteTick()
   } catch {
     // The next interval retries while the session is still open.
   } finally {
@@ -50,40 +59,66 @@ const menuItems = [
   { id: 'analysis', label: '分析' },
 ]
 
-function revealActiveMenu() {
-  nextTick(() => menuRef.value?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' }))
+const selectedMenuKeys = computed(() => menuItems.some((item) => item.id === route.name) ? [route.name] : [])
+const activeMenuLabel = computed(() => menuItems.find((item) => item.id === route.name)?.label || '菜单')
+
+function closeMobileMenu() {
+  mobileMenuOpen.value = false
 }
 
-watch(() => route.name, revealActiveMenu)
+function navigateMenu({ key }) {
+  closeMobileMenu()
+  if (key !== route.name) router.push({ name: key })
+}
+
+watch(() => route.name, closeMobileMenu)
 
 async function switchMarket(id) {
-  if (id === store.market) return
+  if (id === store.market || !auth.authenticated) return
   store.setMarket(id)
   if (isMarketOpen(id)) await refreshQuotes()
   else {
     refreshVersion.value += 1
-    await store.loadSummary()
+    await store.loadSummary().catch(() => {})
   }
 }
 
 async function refreshQuotes() {
+  if (!active || !auth.authenticated) return
   try {
     await refreshMarket(false)
-    await store.loadSummary()
-    refreshVersion.value += 1
   } catch {
-    await store.loadSummary()
-    refreshVersion.value += 1
+    if (!active || !auth.authenticated) return
+  }
+  if (!active || !auth.authenticated) return
+  await store.loadSummary().catch(() => {})
+  if (active && auth.authenticated) refreshVersion.value += 1
+}
+
+async function signOut() {
+  if (logoutBusy.value) return
+  logoutBusy.value = true
+  try {
+    await auth.logout()
+    await router.replace({ name: 'login' })
+  } catch (error) {
+    const detail = error?.response?.data?.detail
+    message.error(typeof detail === 'string' ? detail : '退出失败，请重试。')
+  } finally {
+    logoutBusy.value = false
   }
 }
 
 onMounted(() => {
-  revealActiveMenu()
+  menuBreakpoint = window.matchMedia('(max-width: 560px)')
+  menuBreakpoint.addEventListener('change', closeMobileMenu)
   if (isMarketOpen(store.market)) refreshQuotes()
-  else store.loadSummary()
+  else store.loadSummary().catch(() => {})
   quoteTimer = window.setInterval(pollQuotes, QUOTE_REFRESH_MS)
 })
 onUnmounted(() => {
+  active = false
+  menuBreakpoint?.removeEventListener('change', closeMobileMenu)
   if (!quoteTimer) return
   window.clearInterval(quoteTimer)
   quoteTimer = undefined
@@ -94,15 +129,27 @@ onUnmounted(() => {
   <div class="page">
     <div class="sticky-top">
       <div class="top-bar">
-        <nav ref="menuRef" class="top-menu" aria-label="主菜单">
-          <router-link
-            v-for="item in menuItems"
-            :key="item.id"
-            :to="{ name: item.id }"
-            class="menu-link"
-            :class="{ active: route.name === item.id }"
-            :aria-current="route.name === item.id ? 'page' : undefined"
-          >{{ item.label }}</router-link>
+        <nav class="top-menu" aria-label="主菜单">
+          <a-menu class="desktop-menu" mode="horizontal" :selected-keys="selectedMenuKeys" @click="navigateMenu">
+            <a-menu-item v-for="item in menuItems" :key="item.id">{{ item.label }}</a-menu-item>
+          </a-menu>
+          <a-dropdown v-model:open="mobileMenuOpen" :trigger="['click']" placement="bottomLeft">
+            <button
+              type="button"
+              class="mobile-menu-trigger"
+              aria-haspopup="menu"
+              :aria-expanded="mobileMenuOpen"
+              :aria-label="`主菜单，当前${activeMenuLabel}`"
+            >
+              <MenuOutlined />
+              <span>{{ activeMenuLabel }}</span>
+            </button>
+            <template #overlay>
+              <a-menu class="mobile-menu-options" :selected-keys="selectedMenuKeys" @click="navigateMenu">
+                <a-menu-item v-for="item in menuItems" :key="item.id">{{ item.label }}</a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
         </nav>
         <div class="top-controls">
           <div class="market-switch" role="tablist" aria-label="市场">
@@ -136,11 +183,29 @@ onUnmounted(() => {
             <path d="M16.5 13.2A6.2 6.2 0 0 1 10.8 5 6.4 6.4 0 1 0 16.5 13.2z" />
           </svg>
         </button>
+        <button
+          type="button"
+          class="theme-toggle"
+          aria-label="退出登录"
+          title="退出登录"
+          :disabled="logoutBusy"
+          @click="signOut"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M10 4H5v16h5M14 8l4 4-4 4M8 12h10" />
+          </svg>
+        </button>
         </div>
       </div>
     </div>
 
-    <SummaryCards v-if="route.name === 'overview'" :summary="store.summary" :loading="store.loading" />
+    <SummaryCards
+      v-if="route.name === 'overview'"
+      :summary="store.summary"
+      :loading="store.loading"
+      :amounts-visible="store.amountsVisible"
+      @toggle-amounts="store.toggleAmounts"
+    />
 
     <div class="main-panel">
       <router-view :key="`${store.market}-${refreshVersion}`" @changed="store.loadSummary()" />
@@ -173,35 +238,49 @@ onUnmounted(() => {
 .top-menu {
   display: flex;
   align-items: center;
-  gap: 4px;
   flex: 1;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.top-menu::-webkit-scrollbar {
-  display: none;
-}
-
-.menu-link {
-  flex: none;
-  padding: 9px 14px;
-  border-radius: 8px;
-  color: var(--muted);
-  font-size: 14px;
+.desktop-menu {
+  flex: 1;
+  min-width: 0;
+  line-height: 40px;
+  border-bottom: 0;
+  background: transparent;
   font-weight: 600;
-  white-space: nowrap;
 }
 
-.menu-link:hover,
-.menu-link.active {
+.desktop-menu :deep(.ant-menu-item),
+.desktop-menu :deep(.ant-menu-submenu) {
+  padding-inline: 14px;
+}
+
+.mobile-menu-trigger {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   background: var(--chip);
   color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-.menu-link.active {
-  color: var(--blue);
+.mobile-menu-trigger span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mobile-menu-options {
+  min-width: 148px;
 }
 
 .top-controls {
@@ -297,9 +376,12 @@ onUnmounted(() => {
     gap: 6px;
   }
 
-  .menu-link {
-    padding: 9px 10px;
-    font-size: 13px;
+  .desktop-menu {
+    display: none;
+  }
+
+  .mobile-menu-trigger {
+    display: inline-flex;
   }
 
   .market-switch {

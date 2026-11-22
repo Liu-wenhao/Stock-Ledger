@@ -1,11 +1,14 @@
 <script setup>
 import { computed } from 'vue'
+import { EyeInvisibleOutlined, EyeOutlined } from '@ant-design/icons-vue'
 import { formatPct, pnlClass, toNumber } from '@/utils/format'
 
 const props = defineProps({
   summary: { type: Object, default: null },
   loading: Boolean,
+  amountsVisible: { type: Boolean, default: true },
 })
+const emit = defineEmits(['toggle-amounts'])
 
 function moneyParts(v, currency = 'USD') {
   const n = toNumber(v)
@@ -132,8 +135,29 @@ const cards = computed(() => {
 <template>
   <div class="kpi-grid">
     <div v-for="card in cards" :key="card.label" class="kpi-card">
-      <div class="label">{{ card.label }}</div>
-      <a-skeleton v-if="loading && !summary" active :paragraph="false" />
+      <div class="label-row">
+        <div class="label">{{ card.label }}</div>
+        <button
+          v-if="card.label === '投资组合金额'"
+          type="button"
+          class="amount-toggle"
+          :aria-label="amountsVisible ? '隐藏全部概览金额' : '显示全部概览金额'"
+          :title="amountsVisible ? '隐藏全部概览金额' : '显示全部概览金额'"
+          :aria-pressed="!amountsVisible"
+          @click="emit('toggle-amounts')"
+        >
+          <EyeOutlined v-if="amountsVisible" />
+          <EyeInvisibleOutlined v-else />
+        </button>
+      </div>
+      <template v-if="!amountsVisible">
+        <div class="value masked" aria-label="金额已隐藏">••••</div>
+        <div v-for="(line, index) in card.secondaryLines || []" :key="index" class="secondary">
+          <span v-if="line.prefix" class="prefix">{{ line.prefix }}</span>
+          <span v-if="line.amount || line.percent" class="masked" aria-label="金额已隐藏">••••</span>
+        </div>
+      </template>
+      <a-skeleton v-else-if="loading && !summary" active :paragraph="false" />
       <template v-else-if="!card.parts">
         <div class="value">—</div>
         <div class="secondary">—</div>
@@ -177,10 +201,40 @@ const cards = computed(() => {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
 }
 
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+  margin-bottom: 8px;
+}
+
 .label {
   font-size: 12px;
   color: var(--muted);
-  margin-bottom: 8px;
+}
+
+.amount-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.amount-toggle:hover {
+  background: var(--chip);
+  color: var(--text);
+}
+
+.masked {
+  letter-spacing: 3px;
 }
 
 .value {
@@ -259,7 +313,7 @@ const cards = computed(() => {
     min-height: 88px;
   }
 
-  .label {
+  .label-row {
     margin-bottom: 6px;
   }
 

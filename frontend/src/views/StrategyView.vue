@@ -72,6 +72,11 @@ const candidateFilter = ref('ready')
 const backtest = ref(null)
 const backtestLoading = ref(false)
 const backtestError = ref('')
+const backtestSettings = ref({ execution: 'next_open', risk_free_rate_pct: 0, slippage_multiplier: 1 })
+const backtestExecution = computed(() => backtest.value?.execution || backtestSettings.value.execution)
+const signalExecutionText = computed(() => backtestExecution.value === 'current_close'
+  ? '收盘确认信号 → 当天按收盘价执行（旧口径）'
+  : '收盘确认信号 → 下一交易日开盘执行')
 const panelBusy = computed(() => loading.value || backtestLoading.value)
 let loadToken = 0
 let backtestToken = 0
@@ -295,7 +300,7 @@ const digestStatement = computed(() => {
   const core = Number(sleeveOf('core').target_pct || 50)
   const sat = Number(sleeveOf('satellite').target_pct || 30)
   const cash = Number(sleeveOf('cash').target_pct || 20)
-  return `${formatMoney(equity.value, 'USD', 0)} 里核心最多 ${core}%、卫星最多 ${sat}%、现金不低于 ${cash}%；核心最多 3 只、卫星最多 5 只，各自按实际只数平分该类型的总额：现在核心单只不超过 ${formatMoney(coreSingleCap.value, 'USD', 0)}，卫星单只不超过 ${formatMoney(singleCap.value, 'USD', 0)}。趋势规则分三批每批 ${formatMoney(tranche.value, 'USD', 0)}，反转规则一次买入、单笔止损亏损不超过权益的 1%（${formatMoney(equity.value * 0.01, 'USD', 0)}）。四条买入规则同日共振时按「收缩突破 > 均线交叉 > RSI超卖 > 超跌反弹」取主导规则。1R 是该规则的 ATR 止损距离，止损锚定首笔入场价；吊灯与触及 MA20 止盈全天候生效，趋势规则再叠加 +1.5R / +2.5R 各减 1/3、尾仓跟随吊灯。收盘满足信号当天就按收盘价买卖；加仓要比上一批再抬升 0.25 倍 ATR；清仓后冷却 5 个交易日。`
+  return `${formatMoney(equity.value, 'USD', 0)} 里核心最多 ${core}%、卫星最多 ${sat}%、现金不低于 ${cash}%；核心最多 3 只、卫星最多 5 只，各自按实际只数平分该类型的总额：现在核心单只不超过 ${formatMoney(coreSingleCap.value, 'USD', 0)}，卫星单只不超过 ${formatMoney(singleCap.value, 'USD', 0)}。趋势规则分三批每批 ${formatMoney(tranche.value, 'USD', 0)}，反转规则一次买入、单笔止损亏损不超过权益的 1%（${formatMoney(equity.value * 0.01, 'USD', 0)}）。四条买入规则同日共振时按「收缩突破 > 均线交叉 > RSI超卖 > 超跌反弹」取主导规则。1R 是信号日 ATR 对应的止损距离，止损锚定首笔真实入场价；吊灯与触及 MA20 止盈每日收盘复核，不必先完成分批，趋势规则再叠加 +1.5R / +2.5R 各减 1/3、尾仓跟随吊灯。回测默认收盘确认信号、下一交易日开盘成交；加仓要比上一批再抬升 0.25 倍 ATR；清仓后冷却 5 个交易日。实际执行仍需人工确认。`
 })
 
 function strategyText() {
@@ -306,7 +311,7 @@ function strategyText() {
     '- 资金分层：核心 0～50%（最多 3 只）／卫星 0～30%（最多 5 只）／现金不低于 20%。每只持仓手动标为核心或卫星。没有信号就空着，不为凑比例买入。',
     '- 单只上限：该类型的总额按实际只数平分。核心 3 只时每只是权益的 16.7%，卫星 4 只时每只 7.5%、5 只时每只 6%。',
     '- 趋势规则分三批建仓，每批 = 单只上限 ÷ 3；反转规则一次买入，股数按「打到 ATR 止损时亏损不超过权益的 1%」反推，且不超过单只上限。',
-    '- 1R = 该规则的止损 ATR 倍数 × 买入当日 ATR，即首笔入场价到 ATR 止损价的距离。',
+    '- 1R = 该规则的止损 ATR 倍数 × 信号日 ATR，即首笔真实入场价到 ATR 止损价的距离。',
     '- 下单前必须写出一句买入理由，写不出来就不买。',
     '',
     '## 二、买入规则（硬条件必须全中，辅助条件按门槛）',
@@ -317,7 +322,7 @@ function strategyText() {
       '',
       `### ${rule.name}（${rule.kind === 'trend' ? '趋势 · 分三批' : '反转 · 一次买入'}）`,
       `建仓方式：${rule.sizing}`,
-      `初始止损：${rule.stop_atr} 倍买入当日 ATR`,
+      `初始止损：${rule.stop_atr} 倍信号日 ATR`,
       `硬条件 · ${rule.core.length} 项全中：`,
       ...rule.core.map((label, i) => `${i + 1}. ${label}`),
       `辅助条件 · ${rule.optional.length} 项中至少 ${rule.need} 项：`,
@@ -329,10 +334,10 @@ function strategyText() {
   lines.push(
     '',
     '## 三、加仓与卖出纪律',
-    '- 收盘满足买入或卖出信号，当天按收盘价成交。',
-    '- 加仓只在盈利时发生，且要「再抬升一档」：收盘高于均价、并且比上一批买价高出至少 0.25 倍初始 ATR，当天按收盘价再买一批。最多三批。',
+    '- 回测默认收盘确认买入或卖出信号，下一交易日开盘成交；真实下单仍需人工确认。',
+    '- 加仓只在盈利时发生，且要「再抬升一档」：收盘高于均价、并且比上一批买价高出至少 0.25 倍初始 ATR，下一交易日开盘再买一批。最多三批。',
     '- 止损只有一套：各规则的 ATR 止损锚定首笔入场价，盈利加仓摊高均价后不会被正常回踩误杀。',
-    '- 吊灯移动止盈与反转触及 MA20 止盈全天候生效，不必先完成分批减仓。',
+    '- 吊灯移动止盈与反转触及 MA20 止盈每日收盘复核，不必先完成分批减仓；不假定日线盘中成交。',
     '- 只有趋势规则做分批减仓：+1.5R 减 1/3，+2.5R 再减 1/3，尾仓跟随 ATR 吊灯。反转规则不分批，直接按上面的止盈条件一次清仓。',
     '- 时间止损按规则区分：均线交叉满 15 日、收缩突破满 20 日，若浮盈仍不到 1.5 倍初始 ATR 就离场（浮盈达到 1.5 倍 ATR 自动豁免）；RSI超卖满 10 日、超跌反弹满 8 日无条件离场。',
     '- 全局失效兜底：持有满 40 天且四条买入规则都不成立则清仓。',
@@ -512,16 +517,25 @@ async function changeSleeve(item, sleeve) {
 }
 
 async function runBacktest() {
+  if (backtestLoading.value) return
+  const riskFree = backtestSettings.value.risk_free_rate_pct
+  const slippage = backtestSettings.value.slippage_multiplier
+  if (riskFree == null || !Number.isFinite(Number(riskFree)) || Number(riskFree) < -5 || Number(riskFree) > 30
+    || slippage == null || !Number.isFinite(Number(slippage)) || Number(slippage) < 1 || Number(slippage) > 5) {
+    backtestError.value = '无风险年化收益率需在 -5% – 30% 之间，滑点倍数需在 1 – 5 之间。'
+    return
+  }
   const token = ++backtestToken
   backtestLoading.value = true
+  backtest.value = null
   backtestError.value = ''
   try {
-    const result = await fetchBacktest(rangeParams())
+    const result = await fetchBacktest({ ...rangeParams(), ...backtestSettings.value })
     if (token === backtestToken) backtest.value = result
   } catch (exception) {
-    if (token === backtestToken) backtestError.value = exception?.message || '回测没有跑完'
+    if (token === backtestToken) backtestError.value = exception?.response?.data?.detail || exception?.message || '回测没有跑完'
   } finally {
-    if (token === backtestToken) backtestLoading.value = false
+    backtestLoading.value = false
   }
 }
 
@@ -608,6 +622,7 @@ const backtestCycles = computed(() => {
           commission: Number(trade.commission || 0),
           pnl: Number(trade.pnl || 0),
           rule: trade.exit_rule || '',
+          signal: trade.exit_signal || '',
         })
       }
     }
@@ -622,7 +637,7 @@ const backtestCycles = computed(() => {
           name: item.name,
           started_at: event.at,
           ended_at: '',
-          triggerAt: event.side === 'Buy' ? event.at : '',
+          triggerAt: event.side === 'Buy' ? event.signal || '' : '',
           triggerRule: event.side === 'Buy' ? event.rule || '' : '',
           fills: [],
           pnl: 0,
@@ -665,7 +680,7 @@ function fillDesc(fill) {
   const parts = [clockText(fill.at), `总额 ${bareMoney(fill.total)}`]
   if (Number(fill.commission) > 0) parts.push(`手续费 ${bareMoney(fill.commission)}`)
   if (fill.rule) parts.push(fill.rule)
-  if (fill.side === 'Buy' && fill.signal && fill.signal !== String(fill.at || '').slice(0, 10)) {
+  if (fill.signal && fill.signal !== String(fill.at || '').slice(0, 10)) {
     parts.push(`信号 ${fill.signal.replaceAll('-', '.')} 收盘满足`)
   }
   if (Number(fill.count) > 1) parts.push(`${fill.count} 条记录合并为一笔`)
@@ -950,7 +965,6 @@ function buildKlineOption() {
   const signalMarks = []
   const signalByDate = new Map()
   for (const fill of klineFills.value) {
-    if (fill.side !== 'Buy') continue
     const sigDay = String(fill.signal || '').slice(0, 10)
     const execDay = String(fill.at || '').slice(0, 10)
     const sigIdx = dates.indexOf(sigDay)
@@ -969,7 +983,7 @@ function buildKlineOption() {
     const sx = top[0]
     const my = top[1] - 16
     const exec = api.coord([mark.execIdx, api.value(1)])
-    const label = fill.isEntry ? fill.rule || '信号' : '加仓'
+    const label = fill.side === 'Sell' ? '卖出' : fill.isEntry ? fill.rule || '信号' : '加仓'
     const bolt = [[2, -8], [-4, 2], [-1, 2], [-2, 8], [4, -2], [1, -2]].map(([px, py]) => [sx + px, my + py])
     return {
       type: 'group',
@@ -1023,9 +1037,11 @@ function buildKlineOption() {
   }
   const signalLogicHtml = (fill) => {
     let h = `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed ${tone.line}">`
-    h += `<div style="color:${KLINE_SIGNAL};font-weight:650">⚡ 收盘触发信号 → 当天按收盘价执行</div>`
-    if (!fill.isEntry) {
-      h += `<div style="font-size:11px;color:${tone.ink};margin-top:2px">加仓信号：收盘高于均价、且比上一批买价再高 0.25 倍初始 ATR，当天按收盘价成交。</div>`
+    h += `<div style="color:${KLINE_SIGNAL};font-weight:650">⚡ ${signalExecutionText.value}</div>`
+    if (fill.side === 'Sell') {
+      h += `<div style="font-size:11px;color:${tone.ink};margin-top:2px">卖出信号：${fill.rule || '满足离场条件'}。</div>`
+    } else if (!fill.isEntry) {
+      h += `<div style="font-size:11px;color:${tone.ink};margin-top:2px">加仓信号：收盘高于均价、且比上一批买价再高 0.25 倍初始 ATR；按所选执行口径成交。</div>`
     } else if (fill.signalRules && fill.signalRules.length) {
       for (const rule of fill.signalRules) {
         h += ruleBlock(
@@ -1129,8 +1145,8 @@ function buildKlineOption() {
       const buy = fill.side === 'Buy'
       const color = buy ? KLINE_BUY : KLINE_SELL
       const execDay = String(fill.at || '').slice(0, 10)
-      const signalNote = buy && fill.signal && fill.signal !== execDay
-        ? `<div style="color:${tone.axis};font-size:10px;opacity:.85">信号 ${fill.signal.replaceAll('-', '.')} 收盘满足条件 → 下一交易日开盘执行</div>`
+      const signalNote = fill.signal && fill.signal !== execDay
+        ? `<div style="color:${tone.axis};font-size:10px;opacity:.85">信号 ${fill.signal.replaceAll('-', '.')} · ${signalExecutionText.value}</div>`
         : ''
       const exitNote = !buy && fill.rule
         ? `<div style="margin-top:3px;font-size:11px"><span style="color:${tone.axis};font-weight:700">卖出逻辑：</span><b style="color:${KLINE_SELL}">${fill.rule}</b></div>`
@@ -1458,12 +1474,18 @@ watch(isDark, () => {
 watch(() => props.reviewRange, () => {
   if (!props.embedded) return
   backtestToken += 1
-  backtestLoading.value = false
   backtest.value = null
   backtestError.value = ''
   klineOpen.value = false
   load()
 })
+
+watch(backtestSettings, () => {
+  backtestToken += 1
+  backtest.value = null
+  backtestError.value = ''
+  klineOpen.value = false
+}, { deep: true })
 
 onMounted(() => {
   load()
@@ -1708,7 +1730,7 @@ onUnmounted(() => {
                 <ArrowRightOutlined class="dexit-arrow" />
                 <span class="dexit trail"><b>ATR 吊灯</b><em>清掉尾仓</em></span>
               </div>
-              <p class="dexit-foot">各规则的 ATR 止损锚定首笔入场价；吊灯止盈与反转触及 MA20 全天候生效，不必先分批。时间止损：均线交叉 15 日、收缩突破 20 日（浮盈达 1.5 倍 ATR 豁免），RSI超卖 10 日、超跌反弹 8 日无条件；满 40 天四条规则都不成立则清仓。收盘满足信号当天按收盘价买卖；加仓要收盘高于均价且比上一批再高 0.25 倍 ATR；清仓后 5 个交易日不买回。</p>
+              <p class="dexit-foot">各规则的 ATR 止损用信号日 ATR、锚定首笔真实入场价；吊灯止盈与反转触及 MA20 每日收盘复核，不必先分批。时间止损：均线交叉 15 日、收缩突破 20 日（浮盈达 1.5 倍 ATR 豁免），RSI超卖 10 日、超跌反弹 8 日无条件；满 40 天四条规则都不成立则清仓。回测默认收盘确认信号、下一交易日开盘买卖；加仓要收盘高于均价且比上一批再高 0.25 倍 ATR；清仓后 5 个交易日不买回。真实执行仍需人工确认。</p>
             </div>
           </div>
 
@@ -1837,7 +1859,7 @@ onUnmounted(() => {
             <h3>只在盈利时加仓</h3>
             <ol>
               <li>下单前在备注写一句买入理由，写不出来就不买。</li>
-              <li>分三批：1/3 试仓 → 站稳再加 → 突破再加。<b>只有趋势规则分批；收盘要高于均价，且比上一批买价再高出至少 0.25 倍初始 ATR，当天按收盘价再买一批。</b></li>
+              <li>分三批：1/3 试仓 → 站稳再加 → 突破再加。<b>只有趋势规则分批；收盘要高于均价，且比上一批买价再高出至少 0.25 倍初始 ATR，回测默认下一交易日开盘再买一批。</b></li>
               <li>同一标的清仓后，<b>强制间隔 5 个交易日</b>才能重新建仓。</li>
             </ol>
             <div class="reentry-guide">
@@ -2213,8 +2235,22 @@ onUnmounted(() => {
         <h2 id="strategy-backtest" class="section-title"><span class="section-number">01</span>历史回测<span class="section-badge">AKQuant</span></h2>
         <p class="section-sub">使用复盘顶部的日期范围，点击“刷新数据”重跑。清空日期则用全部已有日线。仅回测持仓与已清仓标的，不限只数，不加入观察名单。普通股票直接读取全市场数据库中的已收盘日线，ETF 沿用原日线数据源。总资金美股 3 万美元、A 股 30 万人民币：核心的标的平分 50%，卫星的标的平分 30%，其余留作现金；符合条件的标的不足 4 只时不分核心卫星，平分 80%。数字不进累计盈亏。</p>
 
+        <div class="bt-settings" aria-label="回测执行与费用设置">
+          <label><span>执行口径</span><a-select v-model:value="backtestSettings.execution" :disabled="backtestLoading" aria-label="回测执行口径" :options="[{ value: 'next_open', label: '下一交易日开盘（默认）' }, { value: 'current_close', label: '信号当日收盘（旧口径）' }]" /></label>
+          <label><span>同币种无风险年化 / %</span><a-input-number v-model:value="backtestSettings.risk_free_rate_pct" :min="-5" :max="30" :precision="2" :step="0.25" :disabled="backtestLoading" aria-label="回测无风险年化收益率百分比" /></label>
+          <label><span>滑点倍数</span><a-input-number v-model:value="backtestSettings.slippage_multiplier" :min="1" :max="5" :precision="2" :step="0.5" :disabled="backtestLoading" aria-label="回测滑点倍数" /></label>
+          <p>修改后不自动运行，请点击顶部“刷新数据”。旧收盘口径只作敏感性对照，不能视为可复现的实盘成交；无风险率默认 0%，不自动读取美债。</p>
+        </div>
+
         <a-alert v-if="backtestError" type="error" :message="backtestError" show-icon class="err" />
+        <div v-if="backtestLoading" class="bt-waiting" role="status"><a-spin /><span>正在读取历史数据并回测，请稍候。</span></div>
+        <a-alert v-if="backtest && (backtest.complete === false || backtest.warnings?.length)" type="warning" :message="backtest.complete === false ? '回测数据不完整，不能作为完整组合收益或有效性结论' : '回测数据与口径提示'" show-icon class="err"><template #description><ul class="bt-warnings"><li v-for="warning in backtest.warnings || []" :key="warning">{{ warning }}</li></ul></template></a-alert>
+        <p v-if="backtest" class="section-sub bt-data-meta">实际评价 {{ dateText(backtest.start) }} – {{ dateText(backtest.end) }} · {{ backtest.currency }} · {{ signalExecutionText }} · 预热 {{ backtest.warmup_bars }} 根 · 完整周期 {{ backtest.closed_cycles ?? '—' }}<br />数据版本 <code>{{ backtest.data_version || '—' }}</code></p>
         <p v-if="backtest" class="section-sub">{{ backtest.profile }}。{{ backtest.note }}</p>
+        <details v-if="backtest?.coverage?.length" class="bt-data-coverage">
+          <summary>查看真实数据覆盖</summary>
+          <div class="table-wrap bt-cycles"><table><thead><tr><th>标的 / 数据源</th><th>已有历史</th><th class="num">评价 / 总日线</th><th class="num">预热 / 要求</th><th class="num">缺失交易日</th><th class="num">异常日线</th><th>覆盖状态</th></tr></thead><tbody><tr v-for="row in backtest.coverage" :key="row.symbol"><td class="rule-cell"><b>{{ tickerOf(row.symbol) }}<template v-if="row.name"> · {{ row.name }}</template></b><small>{{ row.source || '—' }}</small></td><td>{{ dateText(row.available_start) }}<br />{{ dateText(row.available_end) }}</td><td class="num">{{ row.window_bars ?? '—' }} / {{ row.bars ?? '—' }}</td><td class="num">{{ row.warmup_bars ?? '—' }} / {{ backtest.warmup_bars }}</td><td class="num">{{ row.missing_sessions ?? '—' }}</td><td class="num">{{ row.invalid_bars ?? '—' }}</td><td class="rule-cell"><b>{{ row.complete === true ? '覆盖完整' : '覆盖不足' }}</b><small v-if="row.error">{{ row.error }}</small><small v-for="warning in row.warnings || []" :key="warning">{{ warning }}</small></td></tr></tbody></table></div>
+        </details>
         <div v-if="backtest" class="bt-grid bt-result">
           <article class="hero-metric">
             <div>
@@ -2279,7 +2315,7 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
-          <p class="section-sub">三行用的是同一笔总资金、同一段日期，每天按收盘价算市值。夏普 = 日收益均值 ÷ 日收益波动 × √252，无风险利率按 0 算；Calmar = 年化收益 ÷ 最大回撤。留着不动的现金会同时压低收益和波动。</p>
+          <p class="section-sub">各行用同一笔总资金和同一段日期，每天按收盘价估值。买入不动也在首个评价日收盘决定、按所选执行口径建仓，扣同口径佣金、税费与滑点，期末只估值、不强制卖出。夏普使用本次指定的同币种无风险年化 {{ backtest.risk_free_rate_pct ?? 0 }}% 折算日收益后计算，不自动读取分析页美债；Calmar = 年化收益 ÷ 最大回撤。留作现金的部分也计入资金与每日收益。</p>
         </template>
         <template v-if="backtest?.rule_stats?.length">
           <h3 class="bt-sub">按规则看</h3>
@@ -2350,7 +2386,7 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
-          <p class="section-sub">都从首笔买入价量起，以 1R（止损距离）为单位，买入后的下一根 K 线开始算到清仓当天。“最深回撤”是持有期间最低价离买入价多远，1.00R 就是盘中碰到了止损线。盈利轮的最深回撤远小于 1R，说明止损留的余地偏宽；接近 1R，说明止损再紧就会把赚钱的单子震出去。只有日线，盘中真实的最低和最高会比这里更极端。</p>
+          <p class="section-sub">都从首笔真实成交价量起，以 1R（信号日 ATR 对应的止损距离）为单位。<template v-if="backtestExecution === 'next_open'">从开盘买入当日计算到开盘清仓前一日，不计清仓后当日的高低波动。</template><template v-else>旧收盘口径从买入后的下一根 K 线计算到收盘清仓当天。</template>“最深回撤”是持有期间最低价离入场价的距离，1.00R 表示日线最低价触及止损线，不能据此假定盘中止损成交。MAE/MFE 只用于诊断，不直接证明应收紧或放宽止损；日线高低价不提供盘中路径与成交顺序。</p>
         </template>
         <div v-if="backtestCycles.length" class="table-wrap bt-cycles">
           <table>
@@ -2377,7 +2413,7 @@ onUnmounted(() => {
                 <td class="num" :class="pnlClass(cycle.pnl)">{{ signedMoney(cycle.pnl) }}</td>
                 <td class="rule-cell">
                   <b>{{ cycle.rules.join('、') || '—' }}</b>
-                  <small v-if="cycle.triggerAt"><ClockCircleOutlined /> {{ clockText(cycle.triggerAt) }} 触发</small>
+                  <small v-if="cycle.triggerAt"><ClockCircleOutlined /> {{ dateText(cycle.triggerAt) }} 收盘信号</small>
                 </td>
                 <td>
                   <a class="kline-link" title="在K线图上查看本轮买卖点" @click.prevent="openCycleKline(cycle)">
@@ -2432,7 +2468,7 @@ onUnmounted(() => {
             <div><span>清仓</span><b>{{ klineCycle.ended_at ? dateText(klineCycle.ended_at) : '持仓中' }}</b></div>
             <div><span>周期盈亏</span><b :class="pnlClass(klineCycle.pnl)">{{ signedMoney(klineCycle.pnl) }}</b></div>
             <div><span>交易笔数</span><b>{{ klineCycle.fills.length }}</b></div>
-            <div class="kline-rules"><span>触发规则</span><b>{{ klineCycle.rules.join('、') || '—' }}</b><small v-if="klineCycle.triggerAt" class="kline-trigger-time"><ClockCircleOutlined /> {{ clockText(klineCycle.triggerAt) }} 触发</small></div>
+            <div class="kline-rules"><span>触发规则</span><b>{{ klineCycle.rules.join('、') || '—' }}</b><small v-if="klineCycle.triggerAt" class="kline-trigger-time"><ClockCircleOutlined /> {{ dateText(klineCycle.triggerAt) }} 收盘信号</small></div>
           </div>
           <div class="kline-scope">
             <span class="kline-scope-label">悬停任意日期的条件清单</span>
@@ -2465,12 +2501,12 @@ onUnmounted(() => {
             </span>
           </div>
           <p v-if="klineExitNote" class="kline-exit-note">{{ klineExitNote }}</p>
-          <p class="kline-note">B = 买入（蓝色实线），S = 卖出（红色虚线）；横线穿过当日 K 线标出成交价落在当天高低区间的哪个位置，圆点即成交价位。琥珀色闪电 ⚡ 是触发信号，标在信号日（收盘满足规则的那根 K 线）上方，当天收盘即成交。悬停<b>任意日期</b>会列出当天至少命中一条必填的规则，逐条给出「必填：」「辅助：」的 ✓/✗；必填一项都没中的规则不显示。四条卖出规则（收缩跌破、均线死叉、RSI超买、超涨回落）同样逐日列出，持仓期间任一条当天刚成立就按收盘价清仓。信号日额外标注触发，卖出日显示卖出逻辑；上方可切换「全部规则 / 仅触发」。阴影是本轮持仓区间，灰色虚线是买入均价。回测按日线收盘判断，信号当天按收盘价成交，成交时间均为日线时刻 23:00（UTC）；加仓要收盘高于均价且比上一批再高 0.25 倍 ATR。同日多条规则共振时按「收缩突破 &gt; 均线交叉 &gt; RSI超卖 &gt; 超跌反弹」取主导规则。拖动滑块或滚轮缩放可查看前后走势。</p>
+          <p class="kline-note">B = 买入（蓝色实线），S = 卖出（红色虚线）；圆点和横线标示含滑点的模拟成交价，可能超出当日高低区间。琥珀色闪电 ⚡ 标在收盘确认买入、加仓或卖出的信号日，连线指向成交日。当前口径：{{ signalExecutionText }}。悬停<b>任意日期</b>可看当日必填和辅助条件的 ✓/✗，以及卖出规则、收盘信号与成交记录；上方可切换「全部规则 / 仅触发」。阴影提示本轮持仓日期范围，灰色虚线是买入均价；开盘清仓后的当日波动不计入下一开盘口径的 MAE/MFE。日线时间戳只是引擎记录，不代表真实分钟成交，也不能还原盘中触发与成交顺序。加仓需收盘高于均价且比上一批再高 0.25 倍初始 ATR；同日多条买入规则共振按「收缩突破 &gt; 均线交叉 &gt; RSI超卖 &gt; 超跌反弹」取主导规则。拖动滑块或滚轮缩放可查看前后走势。</p>
         </a-modal>
 
         <section class="bt-rules" aria-label="回测规则">
           <h3>回测规则</h3>
-          <p>收盘判断，信号当天按收盘价成交。每条规则硬条件必须全中，辅助条件按各自门槛。同一天多条规则共振时，按「收缩突破 &gt; 均线交叉 &gt; RSI超卖 &gt; 超跌反弹」取主导规则，建仓与离场都跟随它。距离、涨幅和止损都按 14 日 ATR 衡量，买入当天的 ATR 锁定为初始尺度。1R 是该规则的 ATR 止损距离。均线交叉和收缩突破先买计划仓位的 1/3，之后收盘高于均价且比上一批买价再高出至少 0.25 倍初始 ATR，当天按收盘价再买一批；另外两套一次买入、不加仓，股数按「打到 ATR 止损时亏损不超过总本金的 1%」封顶。离场：各规则 ATR 止损锚定首笔入场价（盈利加仓摊高均价后不会被正常回踩误杀），吊灯止盈与反转触及 MA20 全天候生效、不必先分批。只有趋势规则做 +1.5R / +2.5R 各减 1/3，尾仓跟随 ATR 吊灯。时间止损：均线交叉满 15 日、收缩突破满 20 日且浮盈不到 1.5 倍初始 ATR 则离场（浮盈达标自动豁免），RSI超卖满 10 日、超跌反弹满 8 日无条件离场；持仓满 40 日且四条规则都不成立也清掉。清仓后 5 个交易日才能再买。总资金 3 万：核心的标的平分 50%，卫星的标的平分 30%，其余 20% 留作现金。A 股按 100 股一手，其他市场按 1 股。A 股计低佣、印花税、过户费，并且 T+1。美股佣金 0.05%、单笔最低 1 美元、没有印花税，可以当日买卖。</p>
+          <p>{{ signalExecutionText }}。指标仅使用当日及此前数据，要求 120 根预热日线；每条规则硬条件必须全中，辅助条件按各自门槛。同一天多条规则共振时，按「收缩突破 &gt; 均线交叉 &gt; RSI超卖 &gt; 超跌反弹」取主导规则，建仓与离场都跟随它。距离、涨幅和止损按 14 日 ATR 衡量，信号日 ATR 锁定为初始尺度，止损锚定首笔真实成交价。1R 是该规则的 ATR 止损距离。均线交叉和收缩突破先买计划仓位的 1/3，之后收盘高于均价且比上一批买价再高出至少 0.25 倍初始 ATR 时，按所选执行口径再买一批；另外两套一次买入、不加仓，股数按「打到 ATR 止损时亏损不超过总本金的 1%」封顶。吊灯止盈与反转触及 MA20 每日收盘复核、不必先分批；不假定盘中止损成交。只有趋势规则做 +1.5R / +2.5R 各减 1/3，尾仓跟随 ATR 吊灯。时间止损：均线交叉满 15 日、收缩突破满 20 日且浮盈不到 1.5 倍初始 ATR 则离场（浮盈达标自动豁免），RSI超卖满 10 日、超跌反弹满 8 日无条件离场；持仓满 40 日且四条规则都不成立也清掉。清仓后 5 个交易日才能再买。总资金以本页本金为准：核心标的平分 50%，卫星标的平分 30%，其余留作现金；不足 4 只时平分 80%。A 股按 100 股一手、计低佣、印花税、过户费并遵守 T+1；其他市场按 1 股。美股佣金 0.05%、单笔最低 1 美元、没有印花税。买入不动按同口径扣费，滑点倍数以本次设置为准，期末不强制卖出。</p>
           <div class="bt-rule-list">
             <article class="bt-rule">
               <h4>均线交叉</h4>
@@ -2495,7 +2531,7 @@ onUnmounted(() => {
                   <b>买入</b>
                   <ol>
                     <li>硬条件 3 项全中，辅助条件 3 项里至少中 2 项，先买计划仓位的 1/3。</li>
-                    <li>之后收盘高于均价、且比上一批买价再高出至少 0.25 倍初始 ATR，当天按收盘价再买 1/3。</li>
+                    <li>之后收盘高于均价、且比上一批买价再高出至少 0.25 倍初始 ATR，按所选执行口径再买 1/3。</li>
                     <li>再满足一次同样的条件，买最后 1/3。</li>
                   </ol>
                 </li>
@@ -2566,7 +2602,7 @@ onUnmounted(() => {
                   <b>买入</b>
                   <ol>
                     <li>硬条件 2 项全中，辅助条件 4 项里至少中 3 项，先买计划仓位的 1/3。</li>
-                    <li>之后收盘高于均价、且比上一批买价再高出至少 0.25 倍初始 ATR，当天按收盘价再买 1/3。</li>
+                    <li>之后收盘高于均价、且比上一批买价再高出至少 0.25 倍初始 ATR，按所选执行口径再买 1/3。</li>
                     <li>再满足一次同样的条件，买最后 1/3。</li>
                   </ol>
                 </li>
@@ -2625,6 +2661,20 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.bt-settings { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 12px; margin: 0 0 18px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.bt-settings label { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
+.bt-settings label > span { color: var(--muted); font-size: 11px; }
+.bt-settings :deep(.ant-select), .bt-settings :deep(.ant-input-number) { width: 100%; }
+.bt-settings > p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.8; }
+.bt-waiting { display: flex; align-items: center; gap: 12px; padding: 20px 0; color: var(--muted); font-size: 12px; }
+.bt-warnings { margin: 0; padding-left: 18px; font-size: 12px; line-height: 1.8; }
+.bt-data-meta { overflow-wrap: anywhere; }
+.bt-data-coverage { margin-bottom: 18px; }
+.bt-data-coverage > summary { color: var(--blue); font-size: 12px; cursor: pointer; }
+@media (max-width: 560px) {
+  .bt-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 14px; }
+  .bt-settings label:first-child { grid-column: 1 / -1; }
+}
 .strategy-page {
   --page-border: var(--border);
   --page-ink: var(--text);

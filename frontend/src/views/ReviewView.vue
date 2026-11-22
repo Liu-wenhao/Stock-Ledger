@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import StrategyView from '@/views/StrategyView.vue'
+import BacktestValidation from '@/components/BacktestValidation.vue'
 import dayjs from 'dayjs'
 import * as echarts from 'echarts'
 import { ReloadOutlined, AimOutlined, SwapOutlined, SafetyOutlined, PieChartOutlined } from '@ant-design/icons-vue'
@@ -20,6 +21,7 @@ const reviewTabs = [
   { key: 'positions', label: '持仓处理' },
   { key: 'reentry', label: '清仓再买入' },
   { key: 'backtest', label: '历史回测' },
+  { key: 'validation', label: '滚动验证' },
 ]
 const activeTab = computed(() =>
   reviewTabs.some((item) => item.key === route.query.tab) ? route.query.tab : 'summary',
@@ -27,22 +29,30 @@ const activeTab = computed(() =>
 let loadToken = 0
 
 const sectionView = ref(null)
+const validationView = ref(null)
 const pageHeading = computed(() => ({
   summary: { title: '交易复盘', description: '从交易结果到行为习惯，让下一次决策更有依据。' },
   positions: { title: '持仓处理', description: '复核当前持仓的信号、风险与止损动作，执行仍需人工确认。' },
   reentry: { title: '清仓再买入', description: '复核已清仓标的的冷却期与再入场条件，不自动买入。' },
   backtest: { title: '历史回测', description: '用持仓与已清仓标的的历史日线验证规则；选择区间后点击刷新数据运行回测，不计入账本盈亏。' },
+  validation: { title: '滚动验证', description: '固定现有四条规则，用随后测试区间与最终留出区间检查稳健性；不调参、不自动启用、不进行实盘交易。' },
 }[activeTab.value]))
 const data = ref(null)
 const loading = ref(true)
 const error = ref('')
-const refreshing = computed(() => activeTab.value === 'summary' ? loading.value : (sectionView.value?.busy ?? true))
+const refreshing = computed(() => {
+  if (activeTab.value === 'summary') return loading.value
+  if (activeTab.value === 'validation') return validationView.value?.busy ?? false
+  return sectionView.value?.busy ?? true
+})
 const range = ref([dayjs().subtract(1, 'month'), dayjs()])
 const rangePresets = [
   { label: '近1个月', value: [dayjs().subtract(1, 'month'), dayjs()] },
   { label: '近3个月', value: [dayjs().subtract(3, 'month'), dayjs()] },
   { label: '今年', value: [dayjs().startOf('year'), dayjs()] },
   { label: '近1年', value: [dayjs().subtract(1, 'year'), dayjs()] },
+  { label: '近3年', value: [dayjs().subtract(3, 'year'), dayjs()] },
+  { label: '近5年', value: [dayjs().subtract(5, 'year'), dayjs()] },
 ]
 const barRef = ref(null)
 const countRef = ref(null)
@@ -362,6 +372,7 @@ async function load() {
 
 function refreshCurrent() {
   if (activeTab.value === 'summary') return load()
+  if (activeTab.value === 'validation') return validationView.value?.reload()
   return sectionView.value?.refresh()
 }
 
@@ -567,6 +578,11 @@ onUnmounted(() => {
       </template>
     </a-spin>
     </template>
+    <BacktestValidation
+      v-else-if="activeTab === 'validation'"
+      ref="validationView"
+      :review-range="range"
+    />
     <StrategyView
       v-else
       ref="sectionView"

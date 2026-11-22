@@ -40,6 +40,8 @@ export const fetchStrategyEngine = () =>
   http.get('/api/analysis/strategy/engine').then((r) => r.data)
 export const fetchBacktest = (params) =>
   http.get('/api/analysis/backtest', { params, timeout: 180000 }).then((r) => r.data)
+export const fetchBacktestValidation = (params) =>
+  http.get('/api/analysis/backtest/validation', { params, timeout: 900000 }).then((r) => r.data)
 export const fetchBacktestCandles = (symbol, params) =>
   http.get('/api/analysis/backtest/candles', { params: { symbol, ...params }, timeout: 120000 }).then((r) => r.data)
 export const fetchTrades = (params) => http.get('/api/trades', { params }).then((r) => r.data)

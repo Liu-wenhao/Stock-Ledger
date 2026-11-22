@@ -8,7 +8,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api import market_api, news, portfolio, trades
+from app.api import auth, market_api, news, portfolio, trades
+from app.core.auth_middleware import AuthenticationMiddleware
 from app.core.config import get_settings
 from app.core.database import Base, SessionLocal, engine
 from app.models.entities import Portfolio
@@ -115,6 +116,7 @@ class MarketScopeMiddleware:
 app = FastAPI(title="Stock Ledger API", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(MarketScopeMiddleware)
+app.add_middleware(AuthenticationMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
@@ -123,6 +125,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
 app.include_router(trades.router)
 app.include_router(portfolio.router)
 app.include_router(market_api.router)

@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,7 +8,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = "mysql+pymysql://stock:stockledger123@127.0.0.1:3306/stock_ledger"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    cors_origins: str = "http://localhost:9999,http://127.0.0.1:9999,http://localhost:5173,http://127.0.0.1:5173"
+    auth_session_hours: int = Field(default=8, ge=1, le=168)
+    auth_cookie_secure: bool = False
     quote_cache_seconds: int = 60
     # Backward-compatible environment flag. MARKET_REFRESH_ENABLED takes
     # precedence when set; YAHOO_REFRESH_ENABLED remains supported.

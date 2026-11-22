@@ -1,9 +1,13 @@
 <script setup>
 import { computed } from 'vue'
 import { theme } from 'ant-design-vue'
+import { useRoute } from 'vue-router'
 import { useTheme } from '@/composables/useTheme'
+import { useAuthStore } from '@/stores/auth'
 
 const { isDark } = useTheme()
+const auth = useAuthStore()
+const route = useRoute()
 const themeConfig = computed(() => ({
   algorithm: isDark.value ? theme.darkAlgorithm : theme.defaultAlgorithm,
   token: {
@@ -21,7 +25,10 @@ const themeConfig = computed(() => ({
 
 <template>
   <a-config-provider :theme="themeConfig">
-    <router-view />
+    <router-view v-slot="{ Component }">
+      <component :is="Component" v-if="auth.authenticated || route.name === 'login'" />
+      <div v-else class="session-loading" role="status">正在验证登录…</div>
+    </router-view>
   </a-config-provider>
 </template>
 
@@ -32,5 +39,12 @@ body,
   width: 100%;
   max-width: none;
   max-height: none;
+}
+
+.session-loading {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  color: var(--muted);
 }
 </style>
