@@ -51,7 +51,11 @@ class AuthenticationTest(unittest.TestCase):
                 yield db
 
         self.api = FastAPI()
-        self.api.add_middleware(AuthenticationMiddleware, session_factory=self.sessions)
+        self.api.add_middleware(
+            AuthenticationMiddleware,
+            session_factory=self.sessions,
+            settings_provider=lambda: self.settings,
+        )
         self.api.add_middleware(
             CORSMiddleware,
             allow_origins=self.settings.cors_origin_list,
@@ -173,7 +177,7 @@ class AuthenticationTest(unittest.TestCase):
         self.assertIn("HttpOnly", session_header)
         self.assertIn("SameSite=lax", session_header)
         self.assertIn("Path=/", session_header)
-        self.assertIn("Max-Age=28800", session_header)
+        self.assertIn("Max-Age=172800", session_header)
         self.assertNotIn(LOGIN_CSRF_COOKIE, self.client.cookies)
         self.assertEqual(self.client.get("/api/portfolio/summary").status_code, 200)
         self.assertEqual(self.client.get("/api/trades/export").status_code, 200)
@@ -186,7 +190,7 @@ class AuthenticationTest(unittest.TestCase):
             stored = db.query(AuthSession).one()
             self.assertNotEqual(stored.token_hash, raw_token)
             self.assertEqual(stored.token_hash, token_hash(raw_token))
-            self.assertEqual(stored.expires_at - stored.created_at, timedelta(hours=8))
+            self.assertEqual(stored.expires_at - stored.created_at, timedelta(hours=48))
             self.assertEqual(db.get(AuthUser, 1).password_hash, self.password_hash)
 
     def test_secure_cookie_can_be_required_for_https(self):
@@ -235,6 +239,72 @@ class AuthenticationTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/trades", headers={"X-CSRF-Token": csrf}).status_code, 401)
         self.assertFalse(self.client.get("/api/auth/session").json()["authenticated"])
         self.assertNotIn(SESSION_COOKIE, self.client.cookies)
+
+    def test_authenticated_requests_extend_session_and_refresh_cookie(self):
+        self.login()
+        with self.sessions() as db:
+            db.query(AuthSession).update({AuthSession.expires_at: utc_now() + timedelta(hours=1)})
+            db.commit()
+        response = self.client.get("/api/portfolio/summary")
+        self.assertEqual(response.status_code, 200)
+        session_headers = [v for v in response.headers.get_list("set-cookie") if v.startswith(SESSION_COOKIE + "=")]
+        self.assertEqual(len(session_headers), 1)
+        self.assertIn("HttpOnly", session_headers[0])
+        self.assertIn("Max-Age=172800", session_headers[0])
+        with self.sessions() as db:
+            remaining = db.query(AuthSession).one().expires_at - utc_now()
+            self.assertGreater(remaining, timedelta(hours=47, minutes=58))
+        # Immediate follow-up is throttled (under 5 minutes elapsed) and skips rewriting the cookie.
+        second = self.client.get("/api/portfolio/summary")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.headers.get_list("set-cookie"), [])
+
+    def test_session_status_also_extends_active_session(self):
+        self.login()
+        with self.sessions() as db:
+            db.query(AuthSession).update({AuthSession.expires_at: utc_now() + timedelta(hours=2)})
+            db.commit()
+        response = self.client.get("/api/auth/session")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["authenticated"])
+        session_headers = [v for v in response.headers.get_list("set-cookie") if v.startswith(SESSION_COOKIE + "=")]
+        self.assertEqual(len(session_headers), 1)
+        self.assertIn("Max-Age=172800", session_headers[0])
+
+    def test_sliding_extension_stops_at_max_session_days(self):
+        self.login()
+        now = utc_now()
+        created = now - timedelta(days=13, hours=20)
+        hard_limit = created + timedelta(days=14)
+        with self.sessions() as db:
+            db.query(AuthSession).update({
+                AuthSession.created_at: created,
+                AuthSession.expires_at: now + timedelta(hours=2),
+            })
+            db.commit()
+        response = self.client.get("/api/portfolio/summary")
+        self.assertEqual(response.status_code, 200)
+        session_headers = [v for v in response.headers.get_list("set-cookie") if v.startswith(SESSION_COOKIE + "=")]
+        self.assertEqual(len(session_headers), 1)
+        self.assertNotIn("Max-Age=172800", session_headers[0])
+        with self.sessions() as db:
+            stored = db.query(AuthSession).one()
+            self.assertLessEqual(abs((stored.expires_at - hard_limit).total_seconds()), 2)
+
+        # Past the 14-day cap: no further extension, and once expired it rejects with 401.
+        with self.sessions() as db:
+            db.query(AuthSession).update({
+                AuthSession.created_at: now - timedelta(days=14, hours=1),
+                AuthSession.expires_at: now + timedelta(minutes=10),
+            })
+            db.commit()
+        capped = self.client.get("/api/portfolio/summary")
+        self.assertEqual(capped.status_code, 200)
+        self.assertEqual(capped.headers.get_list("set-cookie"), [])
+        with self.sessions() as db:
+            db.query(AuthSession).update({AuthSession.expires_at: utc_now() - timedelta(seconds=1)})
+            db.commit()
+        self.assertEqual(self.client.get("/api/portfolio/summary").status_code, 401)
 
     def test_password_reset_revokes_old_sessions_and_keeps_single_admin(self):
         self.login()

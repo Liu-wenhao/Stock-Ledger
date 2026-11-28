@@ -604,7 +604,12 @@ def _remember_breadth_day(db, market: str, day: date, fresh: dict, *, phase: str
         )
         return
     if phase != "pm":
-        if row.above_ma20 is None and fresh.get("above_ma20") is not None:
+        if (
+            row.above_ma20 is None
+            and fresh.get("above_ma20") is not None
+            and (row.advancers, row.decliners, row.unchanged) == (advancers, decliners, unchanged)
+            and row.arms == dec(fresh.get("arms"))
+        ):
             row.above_ma20 = dec(fresh.get("above_ma20"))
         return
     row.advancers = advancers
@@ -612,10 +617,15 @@ def _remember_breadth_day(db, market: str, day: date, fresh: dict, *, phase: str
     row.unchanged = unchanged
     row.up_ratio = dec(up_ratio)
     row.breadth = dec(breadth)
-    if fresh.get("arms") is not None:
-        row.arms = dec(fresh.get("arms"))
-    if fresh.get("above_ma20") is not None:
-        row.above_ma20 = dec(fresh.get("above_ma20"))
+    row.arms = dec(fresh.get("arms"))
+    row.above_ma20 = dec(fresh.get("above_ma20"))
+
+
+def _same_breadth_reading(chart, reading) -> bool:
+    return all(
+        getattr(chart, field) == getattr(reading, field)
+        for field in ("advancers", "decliners", "unchanged", "arms")
+    )
 
 
 def _sync_breadth_days_from_arms(db, market: str) -> None:
@@ -623,8 +633,8 @@ def _sync_breadth_days_from_arms(db, market: str) -> None:
     from app.models.entities import ArmsReading, BreadthDay
 
     have = {
-        (row.bar_date, row.book)
-        for row in db.query(BreadthDay.bar_date, BreadthDay.book).filter(BreadthDay.market == market).all()
+        (row.bar_date, row.book): row
+        for row in db.query(BreadthDay).filter(BreadthDay.market == market).all()
     }
     readings = (
         db.query(ArmsReading)
@@ -641,17 +651,9 @@ def _sync_breadth_days_from_arms(db, market: str) -> None:
     changed = False
     for (day, book), row in best.items():
         if (day, book) in have:
-            if row.above_ma20 is None:
-                continue
-            chart = (
-                db.query(BreadthDay)
-                .filter(BreadthDay.market == market, BreadthDay.bar_date == day, BreadthDay.book == book)
-                .one_or_none()
-            )
-            if chart is not None and chart.above_ma20 is None:
-                from decimal import Decimal
-
-                chart.above_ma20 = Decimal(str(row.above_ma20))
+            chart = have[(day, book)]
+            if _same_breadth_reading(chart, row) and chart.above_ma20 != row.above_ma20:
+                chart.above_ma20 = row.above_ma20
                 changed = True
             continue
         _remember_breadth_day(
@@ -670,7 +672,6 @@ def _sync_breadth_days_from_arms(db, market: str) -> None:
             book=book,
         )
         changed = True
-        have.add((day, book))
     if changed:
         db.commit()
 
@@ -1198,8 +1199,8 @@ def _fill_above_ma20(market: str, day: date, phase: str) -> None:
                 .filter(BreadthDay.market == market, BreadthDay.bar_date == day, BreadthDay.book == book)
                 .one_or_none()
             )
-            if chart is not None and chart.above_ma20 is None and row.above_ma20 is not None:
-                chart.above_ma20 = row.above_ma20
+            if chart is not None and row.above_ma20 is not None:
+                _remember_breadth_day(db, market, day, _reading_dict(row), phase=phase, book=book)
         db.commit()
     finally:
         db.close()
@@ -1599,12 +1600,19 @@ def _decorate_book(payload: dict, key: str, label: str, pair: str) -> dict:
 
 def _store_books(market: str, groups: dict[str, list]) -> list[dict]:
     amount = market == "cn"
+    due = arms_due(market)
+    session_day = due[0] if due else (_shanghai_now() if market == "cn" else _new_york_now()).date()
+    phase = due[1] if due else "live"
     tallies: dict[str, dict] = {}
     for key, label, pair in _compute_books(market):
         payload = _tally_rows(groups.get(key) or [], amount=amount, label=label)
         if not payload:
             continue
-        tallies[key] = _decorate_book(payload, key, label, pair)
+        tallies[key] = {
+            **_decorate_book(payload, key, label, pair),
+            "session_date": session_day.isoformat(),
+            "phase": phase,
+        }
     books = []
     for key, label, pair in _BOOKS[market]:
         payload = tallies.get(key)
@@ -1695,6 +1703,8 @@ def _public_reading(row) -> dict:
     label, pair = _book_meta(getattr(row, "book", "") or "")
     data["key"] = getattr(row, "book", "") or ""
     data["pair"] = pair
+    data["session_date"] = row.bar_date.isoformat() if row.bar_date else None
+    data["phase"] = row.phase or ""
     if label and data.get("count"):
         data["universe"] = f"{label} {data['count']} 家"
     return data
@@ -1897,65 +1907,26 @@ def _book_order(market: str, key: str | None) -> int:
         return len(keys)
 
 
-_open_counts_cache: dict[str, tuple[float, dict | None]] = {}
-
-
-def _stored_session_counts(market: str) -> dict | None:
-    """Last completed history row, without an Arms figure, when the live list fails."""
-    from app.core.database import SessionLocal
-    from app.models.entities import BreadthDay
-
-    db = SessionLocal()
-    try:
-        row = (
-            db.query(BreadthDay)
-            .filter(BreadthDay.market == market, BreadthDay.book == _default_book(market))
-            .order_by(BreadthDay.bar_date.desc())
-            .first()
-        )
-    finally:
-        db.close()
-    if row is None:
-        return None
-    up, down, flat = row.advancers, row.decliners, row.unchanged
-    count = up + down + flat
-    if count <= 0:
-        return None
-    label, _pair = _book_meta(_default_book(market))
-    universe = label or ("美股" if market == "us" else "沪深A股")
-    return {
-        "universe": universe,
-        "count": count,
-        "advancers": up,
-        "decliners": down,
-        "unchanged": flat,
-        "up_ratio": None if row.up_ratio is None else float(row.up_ratio),
-        "arms": None,
-        "median_change": None,
-        "strong_up": None,
-        "strong_down": None,
-        "prior_date": row.bar_date.isoformat(),
-    }
+_open_counts_cache: dict[str, tuple[float, list[dict]]] = {}
 
 
 def _open_session_counts(market: str) -> list[dict] | None:
-    """Live advance/decline and Arms. This print is not written onto the daily chart."""
+    """Live advance/decline and Arms. None when closed or the live list is still empty.
+
+    An empty live list must not invent a stripped history row: that hid the morning
+    Arms checkpoint and told the UI the TRIN was missing.
+    """
     if arms_due(market) is not None:
         return None
     now = time.time()
     live = [dict(item) for item in scan_market_books(market)]
     if live:
+        _open_counts_cache[market] = (now, live)
         return live
     cached = _open_counts_cache.get(market)
-    if cached and now - cached[0] < 30:
+    if cached and now - cached[0] < 30 and cached[1]:
         return cached[1]
-    prior = _stored_session_counts(market)
-    if prior:
-        prior["key"] = _default_book(market)
-        prior["pair"] = _book_meta(prior["key"])[1]
-        live = [prior]
-    _open_counts_cache[market] = (now if live else now - 15, live)
-    return live
+    return None
 
 
 def _attach_arms_reading(payload: dict, market: str) -> None:
@@ -1975,17 +1946,10 @@ def _attach_arms_reading(payload: dict, market: str) -> None:
         payload["note"] = note
 
     live = _open_session_counts(market)
-    if live is not None:
-        if not live and scan_pending(market):
-            finish(None, [], "正在分批读取涨跌家数和阿姆士。")
-            return
-        books = [{key: value for key, value in item.items() if key != "prior_date"} for item in live]
+    if live:
+        books = [dict(item) for item in live]
         primary = next((item for item in books if item.get("key") == _default_book(market)), books[0] if books else None)
-        extra = "这是盘中这一刻，历史图仍用收盘。"
-        dated = next((item.get("prior_date") for item in live if item.get("prior_date")), None)
-        if dated:
-            extra = f"涨跌家数是 {dated} 的。阿姆士收盘后才写入历史。"
-        finish(primary, books, extra)
+        finish(primary, books, "这是盘中这一刻，历史图仍用收盘。")
         return
     breadth, caption, books = ensure_arms_reading(market)
     if breadth is None and scan_pending(market):
@@ -2035,7 +1999,7 @@ def _sina_closes(code: str) -> list[tuple[str, float, float]]:
 
 
 def breadth_history_payload(db, market: str, book: str = "") -> dict:
-    from app.models.entities import BreadthDay
+    from app.models.entities import ArmsReading, BreadthDay
 
     market = market if market in {"us", "cn", "hk"} else "us"
     book = book or _default_book(market)
@@ -2046,6 +2010,20 @@ def breadth_history_payload(db, market: str, book: str = "") -> dict:
         .order_by(BreadthDay.bar_date.asc())
         .all()
     )
+    checkpoints = (
+        db.query(ArmsReading)
+        .filter(ArmsReading.market == market, ArmsReading.book == book)
+        .order_by(ArmsReading.bar_date.asc(), ArmsReading.phase.asc())
+        .all()
+    )
+    by_day = {}
+    for reading in checkpoints:
+        if reading.bar_date not in by_day or reading.phase == "pm":
+            by_day[reading.bar_date] = reading
+
+    def phase_of(row) -> str:
+        reading = by_day.get(row.bar_date)
+        return reading.phase if reading and _same_breadth_reading(row, reading) else "pm"
     basis = "成交量" if market == "us" else "成交额"
     label, pair = _book_meta(book)
     universe = label or {"us": "美股", "cn": "沪深A股", "hk": "港股"}[market]
@@ -2058,12 +2036,14 @@ def breadth_history_payload(db, market: str, book: str = "") -> dict:
     }
     note = notes[market]
     return {
+        "book": book,
         "universe": universe,
         "basis": basis,
         "note": note,
         "points": [
             {
                 "date": row.bar_date.isoformat(),
+                "phase": phase_of(row),
                 "advancers": row.advancers,
                 "decliners": row.decliners,
                 "unchanged": row.unchanged,

@@ -28,6 +28,7 @@ const benchmarkLoading = ref(false)
 const analysisError = ref('')
 const benchmarkError = ref('')
 const fxDirection = ref('cny_usd')
+const chartSelection = ref({})
 const defaultRanges = [
   { key: '1W', label: '1周' }, { key: '1M', label: '1个月' },
   { key: '3M', label: '3个月' }, { key: '6M', label: '6个月' },
@@ -46,6 +47,7 @@ const benchmarkDefinitions = [
   { key: 'bitcoin', label: '比特币' },
   { key: 'fx', label: '美元兑人民币' },
 ]
+const benchmarkChartLabels = { treasury: '3个月美债', gold: '黄金' }
 let loadToken = 0
 let benchmarkToken = 0
 let barChart
@@ -99,6 +101,40 @@ const monthlyBenchmarks = computed(() => comparisonSeries.value.map((item) => {
     values: (monthly.value.items || []).map((month) => monthlyReturn(points, month.start_date, month.end_date)),
   }
 }))
+
+const monthlyChartSeries = computed(() => {
+  const items = monthly.value.items || []
+  const benchmark = monthly.value.benchmark || 'QQQ'
+  return [
+    {
+      key: 'portfolio', name: '投资组合', detail: `投资组合（${currency.value}）`,
+      unit: currency.value, values: items.map((item) => returnNumber(item.portfolio_percent)),
+      color: benchmarkColors.portfolio,
+    },
+    {
+      key: 'qqq', name: benchmark, detail: benchmark,
+      values: items.map((item) => returnNumber(item.benchmark_percent)),
+      color: benchmarkColors.qqq,
+    },
+    ...monthlyBenchmarks.value.map((item) => ({
+      key: item.key, name: benchmarkChartLabels[item.key] || item.label, detail: item.label,
+      values: item.values, color: benchmarkColors[item.key],
+    })),
+  ]
+})
+
+const chartDateRange = computed(() => {
+  const items = monthly.value.items || []
+  const start = items[0]?.start_date
+  const end = items[items.length - 1]?.end_date
+  return start && end ? `${start} — ${end}` : ''
+})
+
+function toggleChartSeries(item) {
+  const selected = chartSelection.value[item.key] !== false
+  chartSelection.value = { ...chartSelection.value, [item.key]: !selected }
+  barChart?.dispatchAction({ type: selected ? 'legendUnSelect' : 'legendSelect', name: item.name })
+}
 
 function completedThrough() {
   const through = new Date()
@@ -187,58 +223,51 @@ function renderBar() {
   if (!barRef.value) return
   if (!barChart) barChart = echarts.init(barRef.value)
   const tone = chartPalette()
-  const compact = window.innerWidth <= 560
+  const compact = barRef.value.clientWidth <= 560
   const items = monthly.value.items || []
-  const bench = monthly.value.benchmark || 'QQQ'
-  const chartSeries = [
-    {
-      name: `投资组合（${currency.value}）`,
-      values: items.map((item) => returnNumber(item.portfolio_percent)),
-      color: benchmarkColors.portfolio,
-    },
-    {
-      name: bench,
-      values: items.map((item) => returnNumber(item.benchmark_percent)),
-      color: benchmarkColors.qqq,
-    },
-    ...monthlyBenchmarks.value.map((item) => ({
-      name: item.label, values: item.values, color: benchmarkColors[item.key],
-    })),
-  ]
-  const visibleMonths = compact ? 4 : 12
+  const chartSeries = monthlyChartSeries.value
+  const visibleMonths = compact ? 3 : Math.min(12, Math.max(3, Math.floor(barRef.value.clientWidth / 110)))
   const zoom = items.length > visibleMonths
   const zoomStart = Math.max(0, 100 - visibleMonths / items.length * 100)
   barChart.setOption(
     {
       animationDuration: 300,
       legend: {
-        type: 'scroll',
-        bottom: 0,
-        left: 0,
-        right: 0,
-        itemWidth: 10,
-        itemHeight: 10,
-        pageTextStyle: { color: tone.muted },
-        pageIconColor: tone.ink,
-        textStyle: { color: tone.ink, fontSize: 12 },
+        show: false,
+        data: chartSeries.map((item) => item.name),
+        selected: Object.fromEntries(chartSeries.map((item) => [item.name, chartSelection.value[item.key] !== false])),
       },
-      grid: { left: compact ? 2 : 8, right: compact ? 44 : 56, top: 16, bottom: zoom ? 78 : 42 },
+      grid: { left: 8, right: compact ? 48 : 60, top: 32, bottom: zoom ? 56 : 28 },
       tooltip: {
         trigger: 'axis',
         confine: true,
-        axisPointer: { type: 'shadow' },
+        axisPointer: { type: 'line', lineStyle: { color: tone.muted, type: 'dashed', width: 1 } },
+        className: 'monthly-return-tooltip',
         backgroundColor: tone.panel,
         borderColor: tone.border,
-        textStyle: { color: tone.ink },
+        padding: [12, 14],
+        textStyle: { color: tone.ink, fontSize: 12 },
+        extraCssText: 'border-radius: 10px; max-width: calc(100% - 8px); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);',
         formatter: (params) => {
           const index = params[0]?.dataIndex ?? 0
           const month = items[index]
           if (!month) return ''
-          const rows = chartSeries.map((item) => {
-            const marker = params.find((entry) => entry.seriesName === item.name)?.marker || ''
-            return `${marker}${item.name} ${displayReturn(item.values[index])}`
+          const encode = echarts.format.encodeHTML
+          const rows = chartSeries.filter((item) => chartSelection.value[item.key] !== false).map((item) => {
+            const value = item.values[index]
+            const valueClass = value == null ? 'muted' : pnlClass(value)
+            const unit = item.unit ? `<span class="return-tooltip-unit">${encode(item.unit)}</span>` : ''
+            return `<div class="return-tooltip-row${item.key === 'portfolio' ? ' is-portfolio' : ''}">
+              <span class="return-tooltip-dot" style="background:${item.color}"></span>
+              <span class="return-tooltip-name">${encode(item.name)}${unit}</span>
+              <strong class="return-tooltip-value ${valueClass}">${displayReturn(value)}</strong>
+            </div>`
           })
-          return `${month.month_key || month.month}<br/>${month.start_date} — ${month.end_date}<br/>${rows.join('<br/>')}`
+          return `<div class="return-tooltip-content">
+            <div class="return-tooltip-heading"><strong>${encode(month.month_key || month.month)}</strong><span>月度收益</span></div>
+            <div class="return-tooltip-dates">${encode(month.start_date)} — ${encode(month.end_date)}</div>
+            ${rows.join('')}
+          </div>`
         },
       },
       xAxis: {
@@ -251,6 +280,9 @@ function renderBar() {
       yAxis: {
         type: 'value',
         position: 'right',
+        name: '收益率',
+        nameTextStyle: { color: tone.muted, fontSize: 11, align: 'right' },
+        nameGap: 16,
         splitLine: noSplitLine,
         axisLine: { show: false },
         axisTick: { show: false },
@@ -258,12 +290,14 @@ function renderBar() {
       },
       dataZoom: zoom ? [
         { type: 'inside', start: zoomStart, end: 100 },
-        { type: 'slider', start: zoomStart, end: 100, bottom: 30, height: 18, borderColor: tone.border, backgroundColor: tone.panel, textStyle: { color: tone.muted } },
+        { type: 'slider', start: zoomStart, end: 100, bottom: 2, height: 18, borderColor: tone.border, backgroundColor: tone.panel, textStyle: { color: tone.muted } },
       ] : [],
       series: chartSeries.map((item, index) => ({
         name: item.name,
         type: 'bar',
-        barMaxWidth: 28,
+        barMaxWidth: compact ? 14 : 24,
+        barGap: '25%',
+        barCategoryGap: '32%',
         data: item.values,
         itemStyle: { color: item.color },
         markLine: index === 0 ? { ...zeroMarkLine, lineStyle: { ...zeroMarkLine.lineStyle, color: tone.border } } : undefined,
@@ -422,8 +456,8 @@ onUnmounted(() => {
           <div>
             <h2 class="section-title">投资组合盈利能力</h2>
             <p class="benchmark-subtitle">
-              标普500 · 3个月美债 · 黄金 · 比特币 · 汇率
-              <span v-if="benchmarks?.end_date">{{ benchmarks.start_date }} — {{ benchmarks.end_date }}</span>
+              <span>月度收益对比</span>
+              <span v-if="chartDateRange" class="benchmark-date-range">{{ chartDateRange }}</span>
             </p>
           </div>
           <div class="benchmark-actions">
@@ -438,22 +472,49 @@ onUnmounted(() => {
         </div>
         <a-alert v-if="benchmarkError" type="error" :message="benchmarkError" show-icon class="analysis-error" />
         <a-spin :spinning="benchmarkLoading">
-          <div ref="barRef" class="chart-box bar-chart" />
-          <p v-if="!dataLoading && !monthly.items?.length" class="benchmark-empty">所选区间没有可用的已完成账本净值。</p>
+          <div class="benchmark-chart-panel">
+            <div class="benchmark-legend-heading">
+              <span>对比标的</span>
+              <span>点击图例显示 / 隐藏</span>
+            </div>
+            <div class="benchmark-legend" role="group" aria-label="月度收益对比图例">
+              <button
+                v-for="item in monthlyChartSeries"
+                :key="item.key"
+                type="button"
+                class="benchmark-legend-item"
+                :class="{ inactive: chartSelection[item.key] === false }"
+                :aria-pressed="chartSelection[item.key] !== false"
+                :aria-label="`${chartSelection[item.key] === false ? '显示' : '隐藏'}${item.detail}`"
+                :title="item.detail"
+                @click="toggleChartSeries(item)"
+              >
+                <span class="benchmark-legend-dot" :style="{ background: item.color }" aria-hidden="true" />
+                <span>{{ item.name }}</span>
+                <span v-if="item.unit" class="benchmark-legend-unit">{{ item.unit }}</span>
+              </button>
+            </div>
+            <div ref="barRef" class="chart-box bar-chart" />
+            <p v-if="!dataLoading && !monthly.items?.length" class="benchmark-empty">所选区间没有可用的已完成账本净值。</p>
+          </div>
         </a-spin>
         <div v-if="benchmarks" class="benchmark-status">
           <span v-for="item in monthlyBenchmarks.filter((series) => series.values.some((value) => value == null))" :key="item.key">
             {{ item.label }}：{{ item.values.every((value) => value == null) ? '缺少有效历史数据' : '部分月份数据缺失' }}
           </span>
         </div>
-        <p class="benchmark-note">按各月实际起止日比较收益，首尾不足整月按实际区间计算。组合为 {{ currency }} 账本净值变动（包含出入金），QQQ、标普500、黄金和比特币为美元收益；仅比较，不进行币种换算。</p>
-        <p class="benchmark-note">3个月美债按已发布年化利率逐日复利折算同期收益，不是年化利率本身；黄金使用 GLD ETF代理。{{ fxDirection === 'usd_cny' ? 'USD/CNY 正收益表示美元升值、人民币贬值。' : 'CNY/USD 正收益表示人民币升值、美元贬值。' }} 缺失数据留空，不填成零收益。</p>
-        <div v-if="benchmarks" class="benchmark-sources">
-          <details v-for="item in comparisonSeries" :key="item.key">
-            <summary>{{ item.label }} · {{ item.source }}</summary>
-            <p>{{ item.note }}</p>
-          </details>
-        </div>
+        <p class="benchmark-note">组合为 {{ currency }} 账本净值变动（含出入金）；QQQ、标普500、黄金及比特币为美元收益，未做币种换算。</p>
+        <details class="benchmark-details">
+          <summary>收益口径与数据来源</summary>
+          <p class="benchmark-note">按各月实际起止日比较收益，首尾不足整月按实际区间计算。缺失数据留空，不填成零收益。</p>
+          <p class="benchmark-note">3个月美债按已发布年化利率逐日复利折算同期收益，不是年化利率本身；黄金使用 GLD ETF代理。{{ fxDirection === 'usd_cny' ? 'USD/CNY 正收益表示美元升值、人民币贬值。' : 'CNY/USD 正收益表示人民币升值、美元贬值。' }}</p>
+          <div v-if="benchmarks" class="benchmark-sources">
+            <details v-for="item in comparisonSeries" :key="item.key">
+              <summary>{{ item.label }} · {{ item.source }}</summary>
+              <p>{{ item.note }}</p>
+            </details>
+          </div>
+        </details>
       </section>
 
       <h2 class="section-title profit-title">获利</h2>
@@ -494,12 +555,15 @@ onUnmounted(() => {
   margin-bottom: 16px;
 }
 .benchmark-subtitle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   margin: 0;
   color: var(--muted);
   font-size: 12px;
   line-height: 1.7;
 }
-.benchmark-subtitle span { display: block; }
+.benchmark-date-range { font-variant-numeric: tabular-nums; }
 .benchmark-actions { display: flex; align-items: center; gap: 10px; }
 .benchmark-actions label { color: var(--muted); font-size: 12px; }
 .benchmark-actions select {
@@ -510,12 +574,99 @@ onUnmounted(() => {
   background: var(--panel);
   color: var(--text);
 }
+.benchmark-chart-panel {
+  min-width: 0;
+  padding: 14px 16px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.benchmark-legend-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.benchmark-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.benchmark-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+.benchmark-legend-item:hover { background: var(--chip); }
+.benchmark-legend-item.inactive { opacity: 0.45; }
+.benchmark-legend-item.inactive .benchmark-legend-dot { filter: grayscale(1); }
+.benchmark-legend-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 8px;
+  border-radius: 2px;
+}
+.benchmark-legend-unit { color: var(--muted); font-size: 10px; }
+.benchmark-details { margin-top: 10px; color: var(--muted); font-size: 12px; }
+.benchmark-details > summary { width: fit-content; cursor: pointer; }
 .benchmark-status { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; color: #d9852a; font-size: 12px; }
 .benchmark-empty { margin: 0; padding: 12px; text-align: center; color: var(--muted); }
 .benchmark-note { margin: 10px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .benchmark-sources { display: grid; gap: 6px; margin: 12px 0 0; color: var(--muted); font-size: 12px; }
 .benchmark-sources summary { cursor: pointer; }
 .benchmark-sources p { margin: 6px 0 0; line-height: 1.7; }
+
+:deep(.return-tooltip-content) {
+  width: min(244px, calc(100vw - 100px));
+  white-space: normal;
+  font-family: inherit;
+}
+:deep(.return-tooltip-heading) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+:deep(.return-tooltip-heading strong) { font-size: 14px; color: var(--text); }
+:deep(.return-tooltip-heading > span) { color: var(--muted); font-size: 11px; }
+:deep(.return-tooltip-dates) {
+  margin: 3px 0 10px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+:deep(.return-tooltip-row) {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  line-height: 1.5;
+}
+:deep(.return-tooltip-row.is-portfolio) {
+  margin-bottom: 4px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+:deep(.return-tooltip-dot) { width: 8px; height: 8px; border-radius: 2px; }
+:deep(.return-tooltip-name) { color: var(--text); }
+:deep(.return-tooltip-unit) { margin-left: 5px; color: var(--muted); font-size: 10px; font-weight: 400; }
+:deep(.return-tooltip-value) { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
 
 .section-title {
   margin: 0 0 8px;
@@ -604,6 +755,12 @@ onUnmounted(() => {
     padding-top: 0;
   }
   .benchmark-actions { flex-wrap: wrap; }
+  .benchmark-heading { gap: 10px; margin-bottom: 12px; }
+  .benchmark-subtitle { font-size: 11px; gap: 2px 8px; }
+  .benchmark-actions { width: 100%; justify-content: space-between; gap: 8px; }
+  .benchmark-chart-panel { padding: 12px 10px 6px; }
+  .benchmark-legend { gap: 6px; }
+  .benchmark-legend-item { padding: 5px 8px; gap: 6px; }
 
   .section-title {
     font-size: 16px;

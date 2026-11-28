@@ -113,7 +113,7 @@ export function isMarketOpen(market, now = new Date()) {
   return isUsMarketOpen(now)
 }
 
-/** Regular NYSE/Nasdaq session: 09:30-16:00 America/New_York. */
+/** US quote polling: 09:30-17:01 America/New_York (past the 16:00 cash close). */
 export function isUsMarketOpen(now = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/New_York',
@@ -131,5 +131,5 @@ export function isUsMarketOpen(now = new Date()) {
     return false
   }
   const minutes = Number(values.hour) * 60 + Number(values.minute)
-  return minutes >= 9 * 60 + 30 && minutes < 16 * 60
+  return minutes >= 9 * 60 + 30 && minutes < 17 * 60 + 1
 }

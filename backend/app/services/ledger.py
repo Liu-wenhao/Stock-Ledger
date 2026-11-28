@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -11,6 +12,7 @@ from app.core.config import get_settings
 from app.models.entities import DailyNav, SymbolMeta, Trade
 from app.services.market import get_history_closes, get_quotes
 from app.services.market_scope import market_currency
+from app.services.price_history import load_history_closes
 from app.services.symbols import exchange_of
 
 ZERO = Decimal("0")
@@ -1508,21 +1510,112 @@ def _close_on_or_before(closes: dict[str, Decimal], day: date) -> Decimal | None
     return closes[max(candidates)]
 
 
-def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) -> dict:
-    """Per-symbol P/L from the session before `start` through `end`.
+@dataclass
+class _PeriodHoldingsData:
+    today: date
+    trades_by_symbol: dict[str, list[tuple[Trade, date]]]
+    quantities: dict[date, dict[str, Decimal]]
+    quotes: dict[str, dict]
+    histories: dict[str, dict[str, Decimal]]
+    history_days: dict[str, list[str]]
+    metas: dict[str, SymbolMeta]
 
-    Same mark as a single day: ending shares at the period's last price, minus
-    shares held at the previous close, minus buys, plus sells.
-    """
+
+def _period_bounds(start: date, end: date, today: date) -> tuple[date, date, date]:
     if end < start:
         start, end = end, start
-    today = us_equity_session_date()
     period_end = min(end, today)
     while period_end.weekday() >= 5:
         period_end -= timedelta(days=1)
     period_start = start
     while period_start.weekday() >= 5:
         period_start += timedelta(days=1)
+    return start, period_start, period_end
+
+
+def period_holdings_many(
+    db: Session, periods: list[tuple[date, date]], portfolio_id: int = 1,
+    *, trades: list[Trade] | None = None,
+) -> list[dict]:
+    """Share one ledger replay and one stored-price read across all requested periods."""
+    if not periods:
+        return []
+    today = us_equity_session_date()
+    bounds = [_period_bounds(start, end, today) for start, end in periods]
+    valid = [(left, right) for _start, left, right in bounds if left <= right]
+    if not valid:
+        data = _PeriodHoldingsData(today, {}, {}, {}, {}, {}, {})
+        return [_period_holdings(data, start, end) for start, end in periods]
+    trades = trades if trades is not None else load_trades(db, portfolio_id)
+    dated_trades = [
+        (trade, trade_us_session_date(trade.closing_time))
+        for trade in sorted(trades, key=lambda trade: (trade.closing_time, trade.id or 0))
+    ]
+    trades_by_symbol: dict[str, list[tuple[Trade, date]]] = {}
+    for trade, session_day in dated_trades:
+        if trade.symbol and trade.side in {"Buy", "Sell"}:
+            trades_by_symbol.setdefault(trade.symbol.upper(), []).append((trade, session_day))
+
+    quantities = {}
+    boundaries = {day for left, right in valid for day in (previous_us_session_date(left), right)}
+    state = PortfolioState()
+    cursor = 0
+    for boundary in sorted(boundaries):
+        while cursor < len(dated_trades) and dated_trades[cursor][1] <= boundary:
+            apply_trade(state, dated_trades[cursor][0])
+            cursor += 1
+        quantities[boundary] = {symbol: position.quantity for symbol, position in state.positions.items()}
+
+    relevant = set()
+    live_symbols = set()
+    for left, right in valid:
+        opening = quantities[previous_us_session_date(left)]
+        closing = quantities[right]
+        for symbol, symbol_trades in trades_by_symbol.items():
+            if (
+                opening.get(symbol, ZERO) > ZERO or closing.get(symbol, ZERO) > ZERO
+                or any(left <= session_day <= right for _trade, session_day in symbol_trades)
+            ):
+                relevant.add(symbol)
+                if right == today:
+                    live_symbols.add(symbol)
+
+    quotes = get_quotes(db, sorted(live_symbols)) if live_symbols else {}
+    histories = load_history_closes(
+        db, sorted(relevant),
+        min(previous_us_session_date(left) for left, _right in valid) - timedelta(days=14),
+        max(right for _left, right in valid),
+    ) if relevant else {}
+    metas = {
+        meta.symbol: meta
+        for meta in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(relevant)).all()
+    } if relevant else {}
+    data = _PeriodHoldingsData(
+        today, trades_by_symbol, quantities, quotes, histories,
+        {symbol: sorted(closes) for symbol, closes in histories.items()}, metas,
+    )
+    return [_period_holdings(data, start, end) for start, end in periods]
+
+
+def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) -> dict:
+    return period_holdings_many(db, [(start, end)], portfolio_id)[0]
+
+
+def _period_close(data: _PeriodHoldingsData, symbol: str, day: date, earliest: date) -> Decimal | None:
+    days = data.history_days.get(symbol, [])
+    index = bisect_right(days, day.isoformat()) - 1
+    if index < 0 or days[index] < earliest.isoformat():
+        return None
+    return data.histories[symbol][days[index]]
+
+
+def _period_holdings(data: _PeriodHoldingsData, start: date, end: date) -> dict:
+    """Per-symbol P/L from the session before `start` through `end`.
+
+    Same mark as a single day: ending shares at the period's last price, minus
+    shares held at the previous close, minus buys, plus sells.
+    """
+    start, period_start, period_end = _period_bounds(start, end, data.today)
 
     empty_totals = {
         "total_gross_pnl": ZERO,
@@ -1539,34 +1632,23 @@ def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) 
     if period_start > period_end:
         return empty
 
-    trades = load_trades(db, portfolio_id)
-    trade_symbols = sorted(
-        {
-            t.symbol.upper()
-            for t in trades
-            if t.symbol and t.side in {"Buy", "Sell"}
-        }
-    )
+    trade_symbols = sorted(data.trades_by_symbol)
     if not trade_symbols:
         return empty
 
     prior = previous_us_session_date(period_start)
-    opening_state = replay_until_session(trades, prior)
-    closing_state = replay_until_session(trades, period_end)
-    trades_by_symbol: dict[str, list[Trade]] = {}
-    for trade in trades:
-        if trade.symbol and trade.side in {"Buy", "Sell"}:
-            trades_by_symbol.setdefault(trade.symbol.upper(), []).append(trade)
+    opening_quantities = data.quantities[prior]
+    closing_quantities = data.quantities[period_end]
 
     relevant: list[str] = []
     window_trades: dict[str, list[Trade]] = {}
     for symbol in trade_symbols:
-        opening_qty = opening_state.positions.get(symbol, PositionState()).quantity
-        closing_qty = closing_state.positions.get(symbol, PositionState()).quantity
+        opening_qty = opening_quantities.get(symbol, ZERO)
+        closing_qty = closing_quantities.get(symbol, ZERO)
         symbol_trades = [
             trade
-            for trade in trades_by_symbol.get(symbol, [])
-            if period_start <= trade_us_session_date(trade.closing_time) <= period_end
+            for trade, session_day in data.trades_by_symbol.get(symbol, [])
+            if period_start <= session_day <= period_end
         ]
         if opening_qty > ZERO or closing_qty > ZERO or symbol_trades:
             relevant.append(symbol)
@@ -1575,25 +1657,15 @@ def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) 
     if not relevant:
         return empty
 
-    include_live = period_end == today
-    quotes = get_quotes(db, relevant) if include_live else {}
-    histories = get_history_closes(
-        relevant,
-        start=datetime.combine(prior - timedelta(days=14), datetime.min.time()),
-        end=datetime.combine(period_end, datetime.max.time()),
-    )
-    metas = {
-        meta.symbol: meta
-        for meta in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(relevant)).all()
-    }
+    include_live = period_end == data.today
 
     items: list[dict] = []
     total_gross_pnl = ZERO
     total_commission = ZERO
     total_pnl = ZERO
     for symbol in relevant:
-        opening_qty = opening_state.positions.get(symbol, PositionState()).quantity
-        closing_qty = closing_state.positions.get(symbol, PositionState()).quantity
+        opening_qty = opening_quantities.get(symbol, ZERO)
+        closing_qty = closing_quantities.get(symbol, ZERO)
         symbol_trades = window_trades.get(symbol, [])
         buy_amount = sum(
             (_dec(trade.qty) * _dec(trade.fill_price) for trade in symbol_trades if trade.side == "Buy"),
@@ -1605,11 +1677,11 @@ def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) 
         )
         commission = sum((_dec(trade.commission) for trade in symbol_trades), ZERO)
 
-        closes = histories.get(symbol, {})
-        prev_close = _close_on_or_before(closes, prior)
-        close_price = _close_on_or_before(closes, period_end)
+        earliest = prior - timedelta(days=14)
+        prev_close = _period_close(data, symbol, prior, earliest)
+        close_price = _period_close(data, symbol, period_end, earliest)
         if include_live:
-            quote = quotes.get(symbol, {})
+            quote = data.quotes.get(symbol, {})
             if quote.get("price") is not None:
                 close_price = _dec(quote.get("price"))
 
@@ -1647,7 +1719,7 @@ def period_holdings(db: Session, start: date, end: date, portfolio_id: int = 1) 
         else:
             status = "已平仓"
 
-        meta = metas.get(symbol)
+        meta = data.metas.get(symbol)
         items.append(
             {
                 "symbol": symbol,

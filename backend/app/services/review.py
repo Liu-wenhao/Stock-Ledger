@@ -8,7 +8,7 @@ Everything here is derived from the same weighted-average cost basis that
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import calendar
 from datetime import date, datetime, timedelta
@@ -19,7 +19,8 @@ from sqlalchemy.orm import Session
 
 from app.models.entities import PositionStop, Trade
 from app.services import market
-from app.services.ledger import load_trades, period_holdings, trade_us_session_date, us_equity_session_date
+from app.services.ledger import load_trades, period_holdings_many, replay, trade_us_session_date, us_equity_session_date
+from app.services.price_history import history_through, load_history_closes
 from app.services.signals import _alpha_strategies, _rsi, _stop_candle, is_etf, rule_catalog, wilder_atr
 
 ZERO = Decimal("0")
@@ -27,14 +28,6 @@ _EPS = Decimal("0.0000001")
 REENTRY_COOLDOWN_SESSIONS = 5
 REENTRY_LOOKBACK_DAYS = 180
 REENTRY_MAX_SYMBOLS = 20
-
-# Holdings and strategy are opened back-to-back in normal use. Daily closes only
-# need occasional refreshes; current quotes still update the stop on every call.
-_HISTORY_CACHE_TTL = timedelta(minutes=5)
-_history_cache: dict[
-    tuple[tuple[str, ...], str, str], tuple[datetime, dict[str, dict[str, Decimal]]]
-] = {}
-
 
 @dataclass
 class Cycle:
@@ -250,9 +243,10 @@ def build_review(
     portfolio_id: int = 1,
     start: date | None = None,
     end: date | None = None,
+    *, trades: list[Trade] | None = None,
 ) -> dict:
     start, end = _resolve_range(start, end)
-    trades = load_trades(db, portfolio_id)
+    trades = trades if trades is not None else load_trades(db, portfolio_id)
     state = _replay(trades)
 
     def in_range(day: date) -> bool:
@@ -307,8 +301,10 @@ def build_review(
 
     # Mark-to-market for the window: names still held and names closed inside it.
     slices = _month_slices(start, end)
-    month_books = [period_holdings(db, left, right, portfolio_id) for left, right in slices]
-    whole = month_books[0] if len(slices) == 1 else period_holdings(db, start, end, portfolio_id)
+    periods = slices if len(slices) == 1 else [*slices, (start, end)]
+    books = period_holdings_many(db, periods, portfolio_id, trades=trades)
+    month_books = books[:len(slices)]
+    whole = books[0] if len(slices) == 1 else books[-1]
     holding_pnl = sum(
         (item["day_pnl"] for item in whole["items"] if item["status"] == "持仓" and item["day_pnl"] is not None),
         ZERO,
@@ -351,13 +347,19 @@ def build_review(
     symbols.sort(key=lambda r: r["realized"])
 
     monthly_items = []
+    monthly_trade_counts = Counter(
+        trade_us_session_date(trade.closing_time).strftime("%Y-%m") for trade in window_trades
+    )
+    cycles_by_month: dict[str, list[Cycle]] = defaultdict(list)
+    for cycle in priced:
+        cycles_by_month[cycle.ended_at.strftime("%Y-%m")].append(cycle)
     for (left, _right), book in zip(slices, month_books):
         key = left.strftime("%Y-%m")
-        month_cycles = [c for c in priced if c.ended_at.strftime("%Y-%m") == key]
+        month_cycles = cycles_by_month[key]
         monthly_items.append(
             {
                 "month": key,
-                "trades": sum(1 for t in window_trades if trade_us_session_date(t.closing_time).strftime("%Y-%m") == key),
+                "trades": monthly_trade_counts[key],
                 "realized": _q(Decimal(book["total_pnl"] or 0)),
                 "wins": sum(1 for c in month_cycles if c.realized > ZERO),
                 "losses": sum(1 for c in month_cycles if c.realized <= ZERO),
@@ -384,8 +386,12 @@ def build_review(
 
     win_days = [c.holding_days for c in wins]
     loss_days = [c.holding_days for c in losses]
+    incomplete_symbols = sorted({
+        item["symbol"] for book in books for item in book["items"] if not item["pricing_complete"]
+    })
 
     return {
+        "warnings": [f"{'、'.join(incomplete_symbols)} 的已存收盘价不足，部分区间盈亏未计入；请补齐历史后复核。"] if incomplete_symbols else [],
         "meta": {
             "trades": len(window_trades),
             "symbols": len({row["symbol"] for row in symbols}),
@@ -493,7 +499,8 @@ def _sessions_since_exit(
 
 
 def _technical_snapshot(
-    symbol: str, closes: dict[str, Decimal], current: Decimal | None
+    symbol: str, closes: dict[str, Decimal], current: Decimal | None,
+    *, bars: list[dict] | None = None,
 ) -> dict:
     ordered_days = sorted(closes)
     values = [closes[d] for d in ordered_days if closes[d] > ZERO]
@@ -510,8 +517,9 @@ def _technical_snapshot(
     # 优先使用日线 K 线跑完整的 4 条 ATR 策略判定
     hit_rules: list[str] = []
     try:
-        from app.services.signals import _load_bars
-        bars = _load_bars(symbol)
+        if bars is None:
+            from app.services.signals import _load_bars
+            bars = _load_bars(symbol, full_market=True, fetch_missing=False)
         if len(bars) >= 25:
             f_closes = [float(b["c"]) for b in bars]
             packs = _alpha_strategies(bars, _rsi(f_closes), _stop_candle(bars), is_etf(symbol))
@@ -538,19 +546,27 @@ def _technical_snapshot(
     }
 
 
-def _get_history_closes_cached(
-    symbols: list[str], start: datetime
-) -> dict[str, dict[str, Decimal]]:
-    """Reuse recent daily closes across the holdings and strategy endpoints."""
-    now = datetime.utcnow()
-    ordered = sorted(set(symbols))
-    key = (tuple(ordered), start.date().isoformat(), now.date().isoformat())
-    cached = _history_cache.get(key)
-    if cached and now - cached[0] < _HISTORY_CACHE_TTL:
-        return cached[1]
-    data = market.get_history_closes(ordered, start)
-    _history_cache[key] = (now, data)
-    return data
+def _load_strategy_bars(
+    db: Session, symbols: list[str] | set[str],
+) -> tuple[dict[str, list[dict]], dict[str, str]]:
+    """Read the same completed strategy inputs for holdings and position plans."""
+    from app.services.signals import _load_bars
+
+    bars_by_symbol: dict[str, list[dict]] = {}
+    history_notes: dict[str, str] = {}
+    for symbol in sorted(set(symbols)):
+        try:
+            bars = _load_bars(symbol, full_market=True, db=db, fetch_missing=False)
+            through = history_through(symbol)
+            if not bars or bars[-1]["d"] < through.isoformat():
+                latest = bars[-1]["d"] if bars else "无"
+                raise ValueError(f"已存日线仅到 {latest}，尚未覆盖 {through} 收盘；补齐前不生成买卖动作")
+            bars_by_symbol[symbol] = bars
+        except Exception as exc:
+            logger.warning("strategy bars unavailable for %s: %s", symbol, exc)
+            bars_by_symbol[symbol] = []
+            history_notes[symbol] = f"{symbol}：{exc}"
+    return bars_by_symbol, history_notes
 
 
 def _position_plan(
@@ -560,6 +576,7 @@ def _position_plan(
     holding_days: int = 0,
     symbol: str | None = None,
     entry_day: date | None = None,
+    *, bars: list[dict] | None = None,
 ) -> dict:
     # 1. 加载 K 线：atr_dec 是最新的 Wilder ATR(14)，atr0 是建仓那天的 ATR（初始止损尺度）
     atr_dec: Decimal | None = None
@@ -567,8 +584,9 @@ def _position_plan(
     ma20_dec: Decimal | None = None
     if symbol:
         try:
-            from app.services.signals import _load_bars
-            bars = _load_bars(symbol)
+            if bars is None:
+                from app.services.signals import _load_bars
+                bars = _load_bars(symbol, full_market=True, fetch_missing=False)
             if len(bars) >= 14:
                 atrs = wilder_atr(bars, 14)
                 if atrs:
@@ -738,6 +756,7 @@ def _enrich_open_positions(
     positions: list[dict],
     quotes: dict[str, dict],
     histories: dict[str, dict[str, Decimal]],
+    *, bars_by_symbol: dict[str, list[dict]] | None = None, include_plans: bool = True,
 ) -> list[dict]:
     today = us_equity_session_date()
     enriched = []
@@ -776,7 +795,10 @@ def _enrich_open_positions(
             if total_pnl is not None and pnl_base > ZERO else None
         )
         holding_days = max((today - cycle_day).days, 0) if cycle_day else 0
-        plan = _position_plan(avg_price, current, relevant, holding_days, symbol=symbol, entry_day=cycle_day)
+        plan = _position_plan(
+            avg_price, current, relevant, holding_days, symbol=symbol, entry_day=cycle_day,
+            bars=bars_by_symbol.get(symbol, []) if bars_by_symbol is not None else None,
+        ) if include_plans else {}
         enriched.append(
             {
                 **row,
@@ -795,8 +817,11 @@ def _enrich_open_positions(
     return enriched
 
 
-def enrich_holding_stop_levels(items: list[dict]) -> list[dict]:
+def enrich_holding_stop_levels(db: Session, items: list[dict]) -> list[dict]:
     """Attach strategy stop prices to open ledger rows for the holdings table."""
+    for row in items:
+        row["suggested_stop_price"] = None
+        row["mandatory_stop_price"] = None
     open_rows = [
         row for row in items
         if Decimal(row.get("quantity") or 0) > ZERO
@@ -810,17 +835,16 @@ def enrich_holding_stop_levels(items: list[dict]) -> list[dict]:
         if row.get("cycle_started_at")
     ]
     start_day = min(starts) if starts else us_equity_session_date()
-    history_start = datetime.combine(
-        start_day - timedelta(days=10), datetime.min.time()
-    )
+    history_start = start_day - timedelta(days=10)
     symbols = sorted({
         str(row["symbol"]).upper() for row in open_rows if row.get("symbol")
     })
     try:
-        histories = _get_history_closes_cached(symbols, history_start)
+        histories = load_history_closes(db, symbols, history_start)
     except Exception as exc:
         logger.warning("holdings stops history unavailable: %s", exc)
         histories = {symbol: {} for symbol in symbols}
+    bars_by_symbol, _history_notes = _load_strategy_bars(db, symbols)
 
     for row in open_rows:
         symbol = str(row.get("symbol") or "").upper()
@@ -842,10 +866,11 @@ def enrich_holding_stop_levels(items: list[dict]) -> list[dict]:
         if current is None and relevant:
             current = relevant[-1]
         if avg_price is None or avg_price <= ZERO:
-            row["suggested_stop_price"] = None
-            row["mandatory_stop_price"] = None
             continue
-        plan = _position_plan(avg_price, current, relevant, symbol=symbol, entry_day=cycle_day)
+        plan = _position_plan(
+            _q(avg_price, "0.0001"), current, relevant, symbol=symbol, entry_day=cycle_day,
+            bars=bars_by_symbol.get(symbol, []),
+        )
         row["suggested_stop_price"] = plan["trailing_stop_price"]
         row["mandatory_stop_price"] = plan["hard_stop_price"]
     return items
@@ -883,6 +908,7 @@ def _build_reentry_candidates(
     quotes: dict[str, dict],
     histories: dict[str, dict[str, Decimal]],
     cutoff: date | None = None,
+    *, bars_by_symbol: dict[str, list[dict]] | None = None,
 ) -> list[dict]:
     candidates = []
     for cycle in _latest_closed_cycles(cycles, open_symbols, today, cutoff):
@@ -898,7 +924,10 @@ def _build_reentry_candidates(
         change_since_exit_pct = None
         if current is not None and exit_price is not None and exit_price > ZERO:
             change_since_exit_pct = _q((current - exit_price) / exit_price * Decimal("100"))
-        technical = _technical_snapshot(symbol, closes, current)
+        technical = _technical_snapshot(
+            symbol, closes, current,
+            bars=bars_by_symbol.get(symbol, []) if bars_by_symbol is not None else None,
+        )
 
         if not cooldown_met:
             status = "cooling"
@@ -1087,12 +1116,16 @@ def build_strategy(
     portfolio_id: int = 1,
     start: date | None = None,
     end: date | None = None,
+    *, section: str = "strategy",
 ) -> dict:
     """Review data plus live position actions and post-exit re-entry candidates."""
-    data = build_review(db, portfolio_id, start, end)
+    trades = load_trades(db, portfolio_id)
+    data = build_review(db, portfolio_id, start, end, trades=trades)
     today = us_equity_session_date()
     open_symbols = {row["symbol"] for row in data["open_positions"]}
-    candidate_cycles = _latest_closed_cycles(data["cycles"], open_symbols, today)
+    candidate_cycles = _latest_closed_cycles(
+        data["cycles"], open_symbols, today, cutoff=data["meta"]["start_date"],
+    ) if section != "positions" else []
     symbols = sorted(open_symbols | {row["symbol"] for row in candidate_cycles})
 
     history_starts = [today - timedelta(days=REENTRY_LOOKBACK_DAYS + 30)]
@@ -1101,7 +1134,6 @@ def build_strategy(
         if started_at:
             history_starts.append(trade_us_session_date(started_at))
     history_start = min(history_starts) - timedelta(days=10)
-    history_start_dt = datetime.combine(history_start, datetime.min.time())
 
     quotes: dict[str, dict] = {}
     histories: dict[str, dict[str, Decimal]] = {symbol: {} for symbol in symbols}
@@ -1111,11 +1143,17 @@ def build_strategy(
         except Exception as exc:
             logger.warning("strategy quotes unavailable: %s", exc)
         try:
-            histories = _get_history_closes_cached(symbols, history_start_dt)
+            histories = load_history_closes(db, symbols, history_start)
         except Exception as exc:
             logger.warning("strategy history unavailable: %s", exc)
 
-    enriched = _enrich_open_positions(data["open_positions"], quotes, histories)
+    plan_symbols = (open_symbols if section != "reentry" else set()) | {row["symbol"] for row in candidate_cycles}
+    bars_by_symbol, history_notes = _load_strategy_bars(db, plan_symbols)
+
+    enriched = _enrich_open_positions(
+        data["open_positions"], quotes, histories,
+        bars_by_symbol=bars_by_symbol, include_plans=section != "reentry",
+    )
     candidates = _build_reentry_candidates(
         data["cycles"],
         open_symbols,
@@ -1123,16 +1161,24 @@ def build_strategy(
         quotes,
         histories,
         cutoff=data["meta"]["start_date"],
-    )
-    try:
-        from app.services.ledger import compute_summary
-
-        cash = Decimal(compute_summary(db, portfolio_id)["cash"])
-    except Exception as exc:
-        logger.warning("strategy cash unavailable: %s", exc)
-        cash = ZERO
+        bars_by_symbol=bars_by_symbol,
+    ) if section != "positions" else []
+    for position in enriched:
+        if position["symbol"] in history_notes:
+            position["action_label"] = "日线待补齐 · 暂不生成动作"
+            position["action_note"] = history_notes[position["symbol"]]
+    for candidate in candidates:
+        if candidate["symbol"] in history_notes:
+            candidate.update({
+                "technical_signal": "", "technical_ready": False, "stabilized": False, "breakout": False,
+                "status": "unavailable" if candidate["cooldown_met"] else "cooling",
+                "status_label": "日线待补齐" if candidate["cooldown_met"] else "冷却中",
+                "status_note": history_notes[candidate["symbol"]],
+            })
+    cash = replay(trades).cash
     return {
         **data,
+        "warnings": [*data["warnings"], *history_notes.values()],
         "open_positions": enriched,
         "reentry_candidates": candidates,
         "reentry_screened": len(candidates),

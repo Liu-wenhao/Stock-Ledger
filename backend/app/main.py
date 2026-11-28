@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api import auth, market_api, news, portfolio, trades
+from app.api import auth, market_api, news, portfolio, research, trades
 from app.core.auth_middleware import AuthenticationMiddleware
 from app.core.config import get_settings
 from app.core.database import Base, SessionLocal, engine
@@ -73,6 +73,15 @@ def init_db() -> None:
                 )
             )
             db.commit()
+        from app.services.research import recover_runs
+
+        recover_runs(db)
+        from app.services.research_ai import recover_analyses
+
+        recover_analyses(db)
+        from app.services.trading_agents import recover_analyses as recover_tradingagents
+
+        recover_tradingagents(db)
     finally:
         db.close()
 
@@ -90,6 +99,15 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        from app.services.research import stop_research
+
+        stop_research()
+        from app.services.research_ai import stop_analysis
+
+        stop_analysis()
+        from app.services.trading_agents import stop_analysis as stop_tradingagents
+
+        stop_tradingagents()
         stop_indicator_monitor()
         stop_bar_archive()
         stop_close_capture()
@@ -130,6 +148,7 @@ app.include_router(trades.router)
 app.include_router(portfolio.router)
 app.include_router(market_api.router)
 app.include_router(news.router)
+app.include_router(research.router)
 
 
 @app.get("/api/health")

@@ -2,7 +2,7 @@
 from decimal import Decimal
 
 from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Index, LargeBinary, Numeric, PrimaryKeyConstraint, String, Text, UniqueConstraint, func
-from sqlalchemy.dialects.mysql import MEDIUMBLOB
+from sqlalchemy.dialects.mysql import MEDIUMBLOB, MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -99,6 +99,83 @@ class StockNews(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class ResearchRun(Base):
+    __tablename__ = "research_run"
+    __table_args__ = (
+        Index("ix_research_run_scope_created", "portfolio_id", "market", "created_at"),
+        Index("ix_research_run_request_status", "request_key", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(ForeignKey("portfolio.id"), nullable=False)
+    market: Mapped[str] = mapped_column(String(8), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    days: Mapped[int] = mapped_column(nullable=False)
+    keywords: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    sources_json: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    result_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    analysis: Mapped["ResearchAnalysis | None"] = relationship(lazy="selectin")
+    tradingagents: Mapped["TradingAgentsAnalysis | None"] = relationship(lazy="selectin")
+
+
+class ResearchAnalysis(Base):
+    __tablename__ = "research_analysis"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("research_run.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    api: Mapped[str] = mapped_column(String(32), nullable=False)
+    input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    input_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    result_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    result_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class TradingAgentsAnalysis(Base):
+    __tablename__ = "tradingagents_analysis"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("research_run.id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    api: Mapped[str] = mapped_column(String(32), nullable=False)
+    version: Mapped[str] = mapped_column(String(32), nullable=False)
+    input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    input_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    result_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model_calls: Mapped[int] = mapped_column(nullable=False, default=0)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    result_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class IndicatorHistoryCache(Base):
+    __tablename__ = "indicator_history_cache"
+
+    symbol: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_blob: Mapped[bytes | None] = mapped_column(
+        LargeBinary().with_variant(MEDIUMBLOB(), "mysql"), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class IndicatorTrendCache(Base):
     """Latest precomputed indicator page and monitor state for one held symbol."""
 
@@ -119,6 +196,27 @@ class IndicatorTrendCache(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+class DataCollectionIssue(Base):
+    __tablename__ = "data_collection_issue"
+    __table_args__ = (Index("ix_data_collection_issue_status_time", "status", "updated_at"),)
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    market: Mapped[str] = mapped_column(String(8), nullable=False, default="")
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(String(512), nullable=False)
+    failure_count: Mapped[int] = mapped_column(nullable=False, default=0)
+    episode: Mapped[int] = mapped_column(nullable=False, default=1)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    recovered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    notified_signature: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    notified_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    notified_episode: Mapped[int | None] = mapped_column(nullable=True)
 
 
 class PriceCache(Base):

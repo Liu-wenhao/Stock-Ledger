@@ -34,6 +34,7 @@ from app.schemas.portfolio import (
     ProfitSeriesResponse,
     ReviewResponse,
     StrategyEngineResponse,
+    StrategyRule,
     StrategyResponse,
     BacktestCandlesResponse,
     BacktestResponse,
@@ -43,9 +44,10 @@ from app.services import benchmarks, ledger, review
 from app.services.ak_backtest import backtest_candles, engine_source, run_book_backtest
 from app.services.backtest_quality import BacktestOptions
 from app.services.backtest_validation import ValidationSettings, run_rolling_validation
+from app.services.indicator_trades import attach_trade_history
 from app.services.market_scope import current_market
 from app.services.position_scope import position_symbols
-from app.services.signals import build_holdings_advice, build_indicator_history
+from app.services.signals import build_holdings_advice, build_indicator_history, rule_catalog
 
 router = APIRouter(prefix="/api", tags=["portfolio"])
 settings = get_settings()
@@ -316,7 +318,7 @@ def holdings(
     items = _merge_watch_rows(db, data["items"]) if watch else data["items"]
     items = _filter_rows(items, q)
     items = _order_price_board(items) if watch and not sort_by else _sort_holding_rows(items, sort_by, sort_order)
-    items = review.enrich_holding_stop_levels(items)
+    items = review.enrich_holding_stop_levels(db, items)
     items = _attach_position_stops(db, items, settings.default_portfolio_id)
     return HoldingsResponse(
         items=[HoldingRow(**{k: v for k, v in i.items() if k in HoldingRow.model_fields}) for i in items],
@@ -487,8 +489,9 @@ def holdings_indicator_history(
 
             cached = cached_indicator_history(db, symbol)
             if cached is not None:
-                return cached
-        return build_indicator_history(symbol, before=before, limit=limit)
+                return attach_trade_history(db, settings.default_portfolio_id, cached)
+        history = build_indicator_history(symbol, before=before, limit=limit)
+        return attach_trade_history(db, settings.default_portfolio_id, history)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -530,10 +533,17 @@ def trading_review(
 def trading_strategy(
     start: date | None = Query(None),
     end: date | None = Query(None),
+    section: Literal["strategy", "positions", "reentry"] = Query("strategy"),
     db: Session = Depends(get_db),
 ):
     """Position actions and post-exit re-entry candidates for the strategy page."""
-    return review.build_strategy(db, start=start, end=end)
+    return review.build_strategy(db, start=start, end=end, section=section)
+
+
+@router.get("/analysis/strategy/rules", response_model=list[StrategyRule])
+def trading_strategy_rules():
+    """Static rule descriptions without ledger, market data or strategy calculations."""
+    return rule_catalog()
 
 
 @router.get("/analysis/strategy/engine", response_model=StrategyEngineResponse)

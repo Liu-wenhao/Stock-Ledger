@@ -7,6 +7,7 @@ import logging
 import math
 import time
 from collections import defaultdict
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -511,10 +512,12 @@ def _build_hold_class():
 
 _HoldStrategy = _build_hold_class()
 
-_advice_cache: dict[tuple, dict[str, list[dict]]] = {}
+_advice_cache: dict[tuple, dict] = {}
 
 
-def advice_marks(symbol: str, bars: list[dict], since: str) -> dict[str, list[dict]]:
+def advice_marks(
+    symbol: str, bars: list[dict], since: str, *, cache: dict | None = None,
+) -> dict[str, list[dict]]:
     """Suggested buys and sells by day for the trend chart.
 
     One position without share counts is walked from the first day on or after `since`:
@@ -540,15 +543,31 @@ def advice_marks(symbol: str, bars: list[dict], since: str) -> dict[str, list[di
         )
     if not rows:
         return {}
-    key = (symbol, since, len(rows), rows[-1]["d"], rows[-1]["c"])
-    if key in _advice_cache:
-        return _advice_cache[key]
-
+    key = (symbol, since)
+    persistent = cache is not None
+    cache = cache if persistent else _advice_cache.get(key, {})
+    old_rows = cache.get("rows", []) if cache.get("version") == 1 and cache.get("key") == list(key) else []
+    if old_rows == rows:
+        return deepcopy(cache.get("marks", {}))
+    start = 0
+    state = {"held": None, "waiting": 0}
+    saved_marks = {}
+    if old_rows and rows[:len(old_rows)] == old_rows:
+        start = len(old_rows)
+        state = deepcopy(cache["state"])
+        saved_marks = cache.get("marks", {})
+    elif old_rows and len(old_rows) == len(rows) and rows[:-1] == old_rows[:-1]:
+        start = len(rows) - 1
+        state = deepcopy(cache["before_last"])
+        saved_marks = {day: marks for day, marks in cache.get("marks", {}).items() if day < rows[-1]["d"]}
     etf = is_etf(symbol)
-    marks: dict[str, list[dict]] = defaultdict(list)
-    held: dict | None = None
-    waiting = 0
-    for index, row in enumerate(rows):
+    marks: dict[str, list[dict]] = defaultdict(list, deepcopy(saved_marks))
+    held: dict | None = state["held"]
+    waiting = state["waiting"]
+    before_last = deepcopy(state)
+    for index in range(start, len(rows)):
+        row = rows[index]
+        before_last = {"held": deepcopy(held), "waiting": waiting}
         if row["d"] < since or index + 1 < 25:
             continue
         window = rows[max(0, index - 139) : index + 1]
@@ -558,7 +577,9 @@ def advice_marks(symbol: str, bars: list[dict], since: str) -> dict[str, list[di
         atr_t = atrs[-1] if atrs else 0.0
         if held:
             held["days"] += 1
-            fresh_sells, held["sell_ready"] = _fresh_sells(window, held.get("sell_ready"))
+            previous_ready = held.get("sell_ready")
+            fresh_sells, ready_sells = _fresh_sells(window, set(previous_ready) if previous_ready is not None else None)
+            held["sell_ready"] = sorted(ready_sells)
             held["high"] = max(held["high"], row["h"])
             rule, entry, atr0, days = held["rule"], held["entry"], held["atr0"], held["days"]
             ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else close
@@ -615,10 +636,20 @@ def advice_marks(symbol: str, bars: list[dict], since: str) -> dict[str, list[di
         marks[row["d"]].append(
             {"side": "B", "rule": RULE_NAME.get(rule, ""), "reason": "、".join(pack["name"] for pack in ready)}
         )
-    if len(_advice_cache) > 64:
-        _advice_cache.clear()
-    _advice_cache[key] = dict(marks)
-    return _advice_cache[key]
+    cache.clear()
+    cache.update({
+        "version": 1,
+        "key": list(key),
+        "rows": rows,
+        "marks": dict(marks),
+        "state": {"held": held, "waiting": waiting},
+        "before_last": before_last,
+    })
+    if not persistent:
+        if len(_advice_cache) > 64:
+            _advice_cache.clear()
+        _advice_cache[key] = cache
+    return deepcopy(dict(marks))
 
 
 def _symbols(db: Session, market: str) -> list[str]:
@@ -662,7 +693,7 @@ def _uses_market_store(symbol: str) -> bool:
 
 
 def _backtest_bars(db: Session, symbol: str, *, end: date | None = None) -> list[dict]:
-    return load_history_bars(db, symbol, end=end)
+    return load_history_bars(db, symbol, end=end, fetch_missing=False)
 
 
 def backtest_candles(

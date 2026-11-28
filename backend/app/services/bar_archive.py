@@ -21,7 +21,15 @@ logger = logging.getLogger(__name__)
 _RETRY_SECONDS = 600
 _retry_at: dict[tuple[str, date], float] = {}
 _stop = threading.Event()
+_wake = threading.Event()
 _thread: threading.Thread | None = None
+
+
+def request_bar_archive(symbol: str, through: date) -> bool:
+    if uses_market_store(symbol) or time.monotonic() < _retry_at.get((symbol, through), 0):
+        return False
+    _wake.set()
+    return True
 
 
 def _stored_through(db: Session, key: str, through: date) -> date | None:
@@ -88,7 +96,8 @@ def _loop() -> None:
                 logger.info("daily archive refreshed %s position symbols", archived)
         except Exception:
             logger.exception("position daily archive failed")
-        _stop.wait(max(1, 60 - (time.monotonic() - started)))
+        _wake.wait(max(1, 60 - (time.monotonic() - started)))
+        _wake.clear()
 
 
 def start_bar_archive() -> None:
@@ -97,6 +106,7 @@ def start_bar_archive() -> None:
     if _thread and _thread.is_alive():
         return
     _stop.clear()
+    _wake.clear()
     _thread = threading.Thread(target=_loop, daemon=True, name="position-bar-archive")
     _thread.start()
     logger.warning("position daily archive started")
@@ -104,3 +114,4 @@ def start_bar_archive() -> None:
 
 def stop_bar_archive() -> None:
     _stop.set()
+    _wake.set()

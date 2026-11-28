@@ -83,19 +83,25 @@ class BacktestDataTest(unittest.TestCase):
         daily.assert_not_called()
 
     def test_etfs_keep_the_original_daily_bar_source(self):
+        from app.services.bars import bar_key
+
         for symbol in (
             "SSE:512480", "SZSE:159934", "SPY", "NASDAQ:QQQ", "RKLX",
             "NASDAQ:SOXX", "NYSE:EWT", "NYSE:CRCA", "NYSE:CRCD", "NYSE:NASA",
             "NYSE:OKLS", "NYSE:RKLZ", "NYSE:SSG", "NYSE:TSLQ",
         ):
             with self.subTest(symbol=symbol):
+                key = bar_key(symbol)
+                if not self.db.query(DailyBar).filter(DailyBar.symbol == key).first():
+                    self.db.add(DailyBar(symbol=key, bar_date=self.day, open=15, high=16, low=14, close=15, volume=100))
+                    self.db.commit()
                 with (
-                    patch("app.services.bars.load_symbol_bars", return_value=[{"d": "2026-11-20", "c": 15}]) as daily,
+                    patch("app.services.bars.load_symbol_bars", side_effect=AssertionError("backtest waited for external history")) as daily,
                     patch.object(market_bars, "load_market_bars", side_effect=AssertionError("ETF read market store")),
                 ):
                     bars = ak_backtest._backtest_bars(self.db, symbol)
                 self.assertEqual(bars[0]["c"], 15)
-                daily.assert_called_once_with(self.db, symbol)
+                daily.assert_not_called()
 
     def test_spcx_current_equity_uses_market_store_not_its_historical_etf_type(self):
         self.assertTrue(ak_backtest._uses_market_store("NYSE:SPCX"))
@@ -112,11 +118,12 @@ class BacktestDataTest(unittest.TestCase):
         self.assertEqual([candle[field] for field in ("o", "h", "l", "c")], [10.0, 12.0, 9.0, 11.0])
 
     def test_etf_candles_keep_the_original_daily_source(self):
-        bar = {"d": "2026-11-20", "o": 1.0, "h": 1.2, "l": 0.9, "c": 1.1, "v": 100}
-        with patch("app.services.bars.load_symbol_bars", return_value=[bar]) as daily:
+        self.db.add(DailyBar(symbol="512480.SS", bar_date=self.day, open=1, high=1.2, low=0.9, close=1.1, volume=100))
+        self.db.commit()
+        with patch("app.services.bars.load_symbol_bars", side_effect=AssertionError("candles waited for external history")) as daily:
             payload = ak_backtest.backtest_candles(self.db, "SSE:512480", self.day, self.day)
 
-        daily.assert_called_once_with(self.db, "SSE:512480")
+        daily.assert_not_called()
         self.assertEqual(payload["candles"][0]["h"], 1.2)
 
     def test_stock_pool_only_contains_holdings_and_closed_positions(self):

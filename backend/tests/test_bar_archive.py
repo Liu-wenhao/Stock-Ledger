@@ -110,13 +110,43 @@ class BarArchiveTest(unittest.TestCase):
         stop = threading.Event()
         with (
             patch.object(bar_archive, "_stop", stop),
-            patch.object(stop, "wait", side_effect=lambda seconds: stop.set()),
+            patch.object(bar_archive._wake, "wait", side_effect=lambda seconds: stop.set()),
             patch.object(sentiment, "capture_due_close", side_effect=RuntimeError("breadth unavailable")) as capture,
             patch.object(bar_archive, "archive_completed_position_bars", return_value=0) as archive,
         ):
             bar_archive._loop()
         capture.assert_not_called()
         archive.assert_called_once_with()
+
+    def test_page_requests_wake_archive_without_fetching_history(self):
+        bar_archive._wake.clear()
+        with (
+            patch("app.services.data_sources.fetch_daily_bars") as provider,
+            patch.object(bar_archive.time, "monotonic", return_value=100),
+        ):
+            self.assertTrue(bar_archive.request_bar_archive("NYSE:SSG", self.day))
+            self.assertTrue(bar_archive._wake.is_set())
+            self.assertTrue(bar_archive.request_bar_archive("NYSE:SSG", self.day))
+            bar_archive._wake.clear()
+            bar_archive._retry_at[("NYSE:SSG", self.day)] = 200
+            self.assertFalse(bar_archive.request_bar_archive("NYSE:SSG", self.day))
+            self.assertFalse(bar_archive._wake.is_set())
+            self.assertFalse(bar_archive.request_bar_archive("NASDAQ:INTC", self.day))
+        provider.assert_not_called()
+
+    def test_reading_partial_history_requests_archive_but_keeps_stored_bars(self):
+        from app.services.price_history import load_history_bars
+
+        bars._save_frozen(self.db, "SSG", self.history, date(2026, 11, 19))
+        with (
+            patch("app.services.price_history.history_through", return_value=self.day),
+            patch.object(bar_archive, "request_bar_archive") as schedule,
+            patch("app.services.data_sources.fetch_daily_bars", side_effect=AssertionError("page performed historical I/O")) as provider,
+        ):
+            stored = load_history_bars(self.db, "NYSE:SSG", fetch_missing=False)
+        self.assertEqual([bar["d"] for bar in stored], ["2026-11-19"])
+        schedule.assert_called_once_with("NYSE:SSG", self.day)
+        provider.assert_not_called()
 
 
 class ArchiveCalendarTest(unittest.TestCase):

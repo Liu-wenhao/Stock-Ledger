@@ -126,19 +126,12 @@ def _positive_d(v: Any) -> Decimal | None:
     return value if value is not None and value > 0 else None
 
 
-def ensure_symbol_meta(db: Session, symbol: str, fetch_remote: bool = False) -> SymbolMeta:
-    row = db.query(SymbolMeta).filter(SymbolMeta.symbol == symbol).first()
+def _new_symbol_meta(symbol: str) -> SymbolMeta:
     provider_symbol = to_market_symbol(symbol) or symbol
-    if row:
-        if not row.name:
-            row.name = KNOWN_NAMES.get(provider_symbol) or row.name
-            db.commit()
-        return row
-
     exchange = symbol.split(":")[0] if ":" in symbol else None
     kind = market_of(symbol)
     currency = {"cn": "CNY", "hk": "HKD"}.get(kind, "USD")
-    row = SymbolMeta(
+    return SymbolMeta(
         symbol=symbol,
         # The legacy column also stores the normalized ticker used by the
         # global-stock-data quote providers.
@@ -148,6 +141,18 @@ def ensure_symbol_meta(db: Session, symbol: str, fetch_remote: bool = False) -> 
         currency=currency,
         logo_url=None,
     )
+
+
+def ensure_symbol_meta(db: Session, symbol: str, fetch_remote: bool = False) -> SymbolMeta:
+    row = db.query(SymbolMeta).filter(SymbolMeta.symbol == symbol).first()
+    if row:
+        if not row.name:
+            provider_symbol = to_market_symbol(symbol) or symbol
+            row.name = KNOWN_NAMES.get(provider_symbol) or row.name
+            db.commit()
+        return row
+
+    row = _new_symbol_meta(symbol)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -193,7 +198,8 @@ def get_quotes(
         return result
 
     # Kill-switch: serve cache only (no external quote overwrite).
-    if not settings.quote_refresh_enabled:
+    refresh_enabled = settings.quote_refresh_enabled
+    if not refresh_enabled:
         force = False
         background_refresh = False
 
@@ -201,9 +207,27 @@ def get_quotes(
     now = datetime.utcnow()
     from app.services.bars import session_closed
 
+    metas = {
+        row.symbol: row for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(unique)).all()
+    }
+    changed = False
     for sym in unique:
-        ensure_symbol_meta(db, sym, fetch_remote=False)
-        cache = db.query(PriceCache).filter(PriceCache.symbol == sym).first()
+        meta = metas.get(sym)
+        if meta is None:
+            db.add(_new_symbol_meta(sym))
+            changed = True
+        elif not meta.name:
+            name = KNOWN_NAMES.get(to_market_symbol(sym) or sym)
+            if name:
+                meta.name = name
+                changed = True
+    if changed:
+        db.commit()
+    caches = {
+        row.symbol: row for row in db.query(PriceCache).filter(PriceCache.symbol.in_(unique)).all()
+    }
+    for sym in unique:
+        cache = caches.get(sym)
         result[sym] = _cache_to_dict(cache, sym)
         fresh = (
             cache
@@ -219,10 +243,10 @@ def get_quotes(
 
     if stale and background_refresh:
         _start_background_refresh(stale)
-    elif stale:
+    elif stale and refresh_enabled:
         # Explicit refresh endpoints wait for fresh data; ordinary reads keep
         # serving the cache while their background refresh runs.
-        fetched = _fetch_global_stock_data_batch(stale)
+        fetched = _fetch_global_stock_data_batch(stale, force=force)
         _persist_quotes(stale, fetched)
         for sym in stale:
             data = fetched.get(sym) or {}
@@ -442,10 +466,16 @@ def _parse_tencent_quote(text: str, code: str) -> dict[str, Any]:
     name = fields[1].strip() if len(fields) > 1 else ""
     if payload and name:
         payload["name"] = name
-    if payload and code.lower().startswith("us") and len(fields) > 6:
+    if payload and len(fields) > 6:
         volume = _positive_d(fields[6])
         if volume:
+            if code.lower().startswith(("sh", "sz")):
+                volume *= 100
             payload["volume"] = volume
+        if code.lower().startswith(("sh", "sz")) and len(fields) > 37:
+            turnover = _positive_d(fields[37])
+            if turnover:
+                payload["turnover"] = turnover * 10000
     return payload
 
 
@@ -505,53 +535,12 @@ def _fetch_us_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def _fetch_global_stock_data_batch(
-    symbols: list[str],
+    symbols: list[str], *, force: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """US quotes try Sina and Tencent before Yahoo. Open A-share and Hong Kong sessions use Tencent."""
-    from app.services.bars import cn_session_closed, hk_session_closed
     from app.services.data_sources import fetch_quotes
 
-    cn_open = not cn_session_closed()
-    hk_open = not hk_session_closed()
-    live_local: list[str] = []
-    rest: list[str] = []
-    for symbol in symbols:
-        kind = market_of(symbol)
-        if kind == "cn" and cn_open:
-            live_local.append(symbol)
-        elif kind == "hk" and hk_open:
-            live_local.append(symbol)
-        else:
-            rest.append(symbol)
-    out: dict[str, dict[str, Any]] = {symbol: {} for symbol in symbols}
-    if live_local:
-        for symbol, quote in _fetch_cn_hk_quotes(live_local).items():
-            if quote.get("price") is not None:
-                out[symbol] = quote
-        rest.extend(symbol for symbol in live_local if out.get(symbol, {}).get("price") is None)
-    if rest:
-        for symbol, quote in fetch_quotes(rest).items():
-            if quote.get("price") is not None:
-                out[symbol] = quote
-    missing_us = [
-        symbol
-        for symbol in symbols
-        if market_of(symbol) not in {"cn", "hk"} and not (out.get(symbol) or {}).get("price")
-    ]
-    missing_local = [
-        symbol
-        for symbol in symbols
-        if market_of(symbol) in {"cn", "hk"} and not (out.get(symbol) or {}).get("price")
-    ]
-    if missing_us:
-        for symbol, quote in _fetch_us_quotes(missing_us).items():
-            if quote.get("price") is not None:
-                out[symbol] = quote
-    if missing_local:
-        for symbol, quote in _fetch_cn_hk_quotes(missing_local).items():
-            if quote.get("price") is not None:
-                out[symbol] = quote
-    return out
+    return fetch_quotes(symbols, force=force)
 
 
 def fetch_tencent_bars(symbol: str, lot_size: int = 1, limit: int = 320) -> list[dict[str, Any]]:

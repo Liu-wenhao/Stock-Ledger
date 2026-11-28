@@ -149,14 +149,17 @@ class PriceHistoryTest(unittest.TestCase):
     def test_etf_and_hk_trends_keep_the_original_daily_source(self):
         for symbol in ("NASDAQ:QQQ", "SSE:512480", "NYSE:SSG", "HKEX:00005"):
             with self.subTest(symbol=symbol):
+                from app.services.bars import _save_frozen, bar_key
+
+                _save_frozen(self.db, bar_key(symbol), self._daily_bars(), self.day)
                 with (
-                    patch("app.services.bars.load_symbol_bars", return_value=self._daily_bars()) as daily,
+                    patch("app.services.bars.load_symbol_bars", side_effect=AssertionError("page fetched external history")) as daily,
                     patch.object(market_bars, "load_market_bars", side_effect=AssertionError("legacy product read market bars")) as market,
                 ):
                     payload = signals.build_indicator_history(symbol, fetch_session_bar=False)
                 self.assertEqual(payload["points"][-1]["close"], 105)
                 self.assertTrue(payload["_history_source_version"].startswith("daily_bar:v1:"))
-                self.assertEqual(daily.call_args.args[1], symbol)
+                daily.assert_not_called()
                 market.assert_not_called()
 
     def test_price_advice_default_loader_is_unchanged(self):
@@ -253,11 +256,33 @@ class PriceHistoryTest(unittest.TestCase):
                 self.assertEqual(payload["points"][-1]["date"], "2026-11-20")
                 live.assert_not_called()
 
-    def test_etf_source_version_includes_bars_saved_by_its_first_history_load(self):
-        with patch("app.services.data_sources.fetch_daily_bars", return_value=self._daily_bars()):
+    def test_missing_etf_history_returns_without_fetching_and_requests_background_archive(self):
+        with (
+            patch("app.services.data_sources.fetch_daily_bars", side_effect=AssertionError("page waited for external history")) as fetch,
+            patch("app.services.bar_archive.request_bar_archive") as schedule,
+        ):
             payload = signals.build_indicator_history("NASDAQ:QQQ", fetch_session_bar=False)
-        self.assertEqual(self.db.query(DailyBar).count(), 45)
+        self.assertEqual(self.db.query(DailyBar).count(), 0)
+        self.assertEqual(payload["points"], [])
+        self.assertTrue(payload["history_pending"])
+        self.assertIn("后台补齐", payload["history_note"])
+        schedule.assert_called_once_with("NASDAQ:QQQ", self.day)
+        fetch.assert_not_called()
         self.assertEqual(payload["_history_source_version"], price_history.history_version(self.db, "NASDAQ:QQQ"))
+
+    def test_pending_history_does_not_emit_intraday_buy_or_sell_signals(self):
+        symbol = "NYSE:SSG"
+        live = {"d": "2026-11-23", "o": 10, "h": 12, "l": 9, "c": 11, "v": 100}
+        pending = {"history_pending": True, "points": [{"strategies": [{"id": "buy", "ready": True}]}]}
+        with (
+            patch.object(indicator_monitor, "build_indicator_history", return_value=pending),
+            patch.object(indicator_monitor, "_record_error") as error,
+            patch("app.services.dingtalk.send_markdown") as notify,
+        ):
+            indicator_monitor._refresh_symbol(symbol, live)
+        error.assert_called_once()
+        notify.assert_not_called()
+        self.assertEqual(indicator_monitor._ready_state(pending, None, None), ({}, []))
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ export const fetchTradingReview = (params) =>
   http.get('/api/analysis/review', { params }).then((r) => r.data)
 export const fetchTradingStrategy = (params) =>
   http.get('/api/analysis/strategy', { params }).then((r) => r.data)
+export const fetchStrategyRules = () =>
+  http.get('/api/analysis/strategy/rules').then((r) => r.data)
 export const fetchStrategyEngine = () =>
   http.get('/api/analysis/strategy/engine').then((r) => r.data)
 export const fetchBacktest = (params) =>

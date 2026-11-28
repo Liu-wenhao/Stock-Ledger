@@ -15,6 +15,7 @@ from app.models.entities import AuthSession, AuthUser
 
 SESSION_COOKIE = "ledger_session"
 LOGIN_CSRF_COOKIE = "ledger_login_csrf"
+SESSION_TOUCH_MIN_EXTENSION = timedelta(minutes=5)
 PASSWORD_ITERATIONS = 600_000
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_.@-]{3,64}")
@@ -92,15 +93,52 @@ def read_session(db: Session, token: str | None, now: datetime | None = None) ->
     return SessionIdentity(username=row.username, csrf_token=csrf_token(token))
 
 
-def create_session(db: Session, hours: int) -> str:
+def create_session(db: Session, hours: int, max_days: int = 14) -> str:
     now = utc_now()
     db.query(AuthSession).filter(AuthSession.expires_at <= now).delete(synchronize_session=False)
     token = secrets.token_urlsafe(32)
+    lifetime = min(timedelta(hours=hours), timedelta(days=max_days))
     db.add(AuthSession(
-        token_hash=token_hash(token), user_id=1, created_at=now, expires_at=now + timedelta(hours=hours),
+        token_hash=token_hash(token), user_id=1, created_at=now, expires_at=now + lifetime,
     ))
     db.commit()
     return token
+
+
+def touch_session(
+    db: Session,
+    token: str | None,
+    hours: int,
+    max_days: int = 14,
+    now: datetime | None = None,
+) -> int | None:
+    """Extend a valid session toward now + hours, capped at created_at + max_days.
+
+    Returns the updated cookie max_age in seconds when extended, or None when no write is needed.
+    """
+    if not token or not TOKEN_PATTERN.fullmatch(token):
+        return None
+    current = now or utc_now()
+    session = (
+        db.query(AuthSession)
+        .filter(
+            AuthSession.user_id == 1,
+            AuthSession.token_hash == token_hash(token),
+            AuthSession.expires_at > current,
+        )
+        .first()
+    )
+    if session is None:
+        return None
+    hard_limit = session.created_at + timedelta(days=max_days)
+    if current >= hard_limit:
+        return None
+    target = min(current + timedelta(hours=hours), hard_limit)
+    if target - session.expires_at < SESSION_TOUCH_MIN_EXTENSION:
+        return None
+    session.expires_at = target
+    db.commit()
+    return max(1, int((target - current).total_seconds()))
 
 
 def configure_login(db: Session, username: str, password: str) -> None:

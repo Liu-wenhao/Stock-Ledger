@@ -27,7 +27,7 @@ def bar_key(symbol: str) -> str:
 
 
 def cash_session_closed(now: datetime | None = None) -> bool:
-    """True when the current US cash session is no longer printing."""
+    """True after 17:01 ET, when holdings quote refresh and session overlays stop."""
     try:
         from zoneinfo import ZoneInfo
 
@@ -39,7 +39,7 @@ def cash_session_closed(now: datetime | None = None) -> bool:
     if et.weekday() >= 5:
         return True
     minutes = et.hour * 60 + et.minute
-    return minutes >= 16 * 60 or minutes < 9 * 60 + 30
+    return minutes >= 17 * 60 + 1 or minutes < 9 * 60 + 30
 
 
 def chart_since(today: date | None = None) -> date:
@@ -316,8 +316,6 @@ def open_session_bars(symbols: list[str], *, when_closed: bool = False) -> dict[
     """
     if cash_session_closed() and not when_closed:
         return {}
-    from app.services.ledger import _as_et, _us_session_date_from_et
-    from app.services.market import _SINA_QUOTE_URL, _parse_as_of, _request_text
     from app.services.market_scope import market_of
 
     session = us_equity_session_date()
@@ -327,6 +325,8 @@ def open_session_bars(symbols: list[str], *, when_closed: bool = False) -> dict[
         from app.services.data_sources import fetch_quotes
 
         for symbol, quote in fetch_quotes(us_symbols).items():
+            if quote.get("bar_date") and quote["bar_date"] != session.isoformat():
+                continue
             price = quote.get("price")
             if price is None:
                 continue
@@ -348,75 +348,41 @@ def open_session_bars(symbols: list[str], *, when_closed: bool = False) -> dict[
             }
     except Exception:
         found = {}
-    missing = [symbol for symbol in us_symbols if bar_key(symbol) not in found]
-    if not missing:
-        return found
-    codes: dict[str, str] = {}
-    for symbol in missing:
-        code = _quote_code(symbol)
-        if code:
-            codes[code.lower()] = bar_key(symbol)
-    if not codes:
-        return found
-    try:
-        text = _request_text(
-            _SINA_QUOTE_URL.format(symbols=",".join(f"gb_{code}" for code in codes)),
-            referer="https://finance.sina.com.cn/",
-        )
-    except Exception:
-        return found
-    for code, key in codes.items():
-        match = re.search(rf'var\s+hq_str_gb_{re.escape(code)}="([^"]*)"', text, flags=re.IGNORECASE)
-        if not match:
-            continue
-        fields = match.group(1).split(",")
-        if len(fields) < 27:
-            continue
-        stamp = _parse_as_of(fields[3])
-        if stamp is None or _us_session_date_from_et(_as_et(stamp, "Asia/Shanghai")) != session:
-            continue
-        try:
-            close = float(fields[1])
-            opened = float(fields[5] or close)
-            high = float(fields[6] or close)
-            low = float(fields[7] or close)
-            volume = float(fields[10] or 0)
-        except ValueError:
-            continue
-        if close <= 0:
-            continue
-        found[key] = {
-            "d": session.isoformat(),
-            "o": opened,
-            "h": high,
-            "l": low,
-            "c": close,
-            "v": volume,
-            "dol": close * volume,
-        }
     return found
 
 
 def cn_session_bars(symbols: list[str]) -> dict[str, dict]:
-    """Today's A-share bars from one Tencent quote request. Not stored."""
-    from app.services.market import _TENCENT_QUOTE_URL, _request_text
-    from app.services.symbols import quote_code
+    """Today's A-share bars from the shared live quote cache. Not stored."""
+    from app.services.data_sources import fetch_quotes
+    from app.services.market import _parse_as_of
+    from app.services.market_scope import market_of
 
     local = _local_now("Asia/Shanghai", None)
     session = _local_session(local, 9 * 60 + 30)
-    codes = {quote_code(symbol): symbol for symbol in symbols}
-    codes = {code: symbol for code, symbol in codes.items() if code}
-    if not codes:
-        return {}
     try:
-        text = _request_text(_TENCENT_QUOTE_URL.format(symbols=",".join(codes)))
+        quotes = fetch_quotes([symbol for symbol in symbols if market_of(symbol) == "cn"])
     except Exception:
         return {}
     found: dict[str, dict] = {}
-    for code, symbol in codes.items():
-        bar = _cn_bar_from_quote(text, code, session)
-        if bar:
-            found[bar_key(symbol)] = bar
+    for symbol, quote in quotes.items():
+        stamp = _parse_as_of(quote.get("price_as_of"))
+        if stamp is None or stamp.date() != session:
+            continue
+        if any(quote.get(field) is None for field in ("open", "high", "low", "price")):
+            continue
+        close = float(quote["price"])
+        if close <= 0:
+            continue
+        volume = float(quote.get("volume") or 0)
+        found[bar_key(symbol)] = {
+            "d": session.isoformat(),
+            "o": float(quote["open"]),
+            "h": float(quote["high"]),
+            "l": float(quote["low"]),
+            "c": close,
+            "v": volume,
+            "dol": float(quote.get("turnover") or close * volume),
+        }
     return found
 
 
@@ -437,21 +403,11 @@ def chart_session_bar(symbol: str, bars: list[dict]) -> dict | None:
 
 def _cn_chart_bar(symbol: str, bars: list[dict]) -> dict | None:
     """A-share print for the current Shanghai session, including lunch. Not stored."""
-    from app.services.market import _TENCENT_QUOTE_URL, _request_text
-    from app.services.symbols import quote_code
-
     local = _local_now("Asia/Shanghai", None)
     session = _local_session(local, 9 * 60 + 30)
     if bars and bars[-1]["d"] >= session.isoformat():
         return None
-    code = quote_code(symbol)
-    if not code:
-        return None
-    try:
-        text = _request_text(_TENCENT_QUOTE_URL.format(symbols=code))
-    except Exception:
-        return None
-    return _cn_bar_from_quote(text, code, session)
+    return cn_session_bars([symbol]).get(bar_key(symbol))
 
 
 def _cn_bar_from_quote(text: str, code: str, session: date) -> dict | None:

@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 from statistics import mean, stdev
 
 from sqlalchemy.orm import Session
@@ -20,7 +19,7 @@ from app.models.entities import PositionStop
 from app.services.ledger import compute_holdings
 
 TARGET_VOL = 0.20
-INDICATOR_COLUMNS_VERSION = 1
+INDICATOR_COLUMNS_VERSION = 2
 
 # Known leveraged products. Sign is the equity beta multiple.
 LEVERAGE = {
@@ -65,12 +64,18 @@ def _ann_vol(rets: list[float]) -> float | None:
     return stdev(rets) * math.sqrt(252)
 
 
-def _load_bars(symbol: str, *, full_market: bool = False, db: Session | None = None) -> list[dict]:
+def _load_bars(
+    symbol: str, *, full_market: bool = False, db: Session | None = None, fetch_missing: bool = True,
+) -> list[dict]:
     from app.core.database import SessionLocal
     from app.services.bars import load_symbol_bars
     from app.services.price_history import load_history_bars
 
-    loader = load_history_bars if full_market else load_symbol_bars
+    if not fetch_missing:
+        def loader(current_db, current_symbol):
+            return load_history_bars(current_db, current_symbol, fetch_missing=False)
+    else:
+        loader = load_history_bars if full_market else load_symbol_bars
     if db is not None:
         return loader(db, symbol)
     session = SessionLocal()
@@ -1439,7 +1444,7 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
     known = {item["symbol"].upper() for item in open_rows}
     known.update(item["symbol"].upper() for item in closed_rows)
     pending = [symbol for symbol in watch_symbols(current_market()) if symbol.upper() not in known]
-    quotes = get_quotes(db, pending, background_refresh=False)
+    quotes = get_quotes(db, pending)
     names = {
         row.symbol: row.name
         for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(pending)).all()
@@ -1480,10 +1485,19 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
         )
     )
     bars_by_symbol: dict[str, list[dict]] = {}
-    if symbols:
-        with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as pool:
-            for symbol, bars in zip(symbols, pool.map(_load_bars, symbols)):
-                bars_by_symbol[symbol] = bars
+    history_notes: dict[str, str] = {}
+    from app.services.price_history import history_through, unfinished_session
+
+    for symbol in symbols:
+        try:
+            bars = _load_bars(symbol, full_market=True, db=db, fetch_missing=False)
+            through = history_through(symbol).isoformat()
+            if not bars or bars[-1]["d"] < through:
+                history_notes[symbol] = f"已存日线仅到 {bars[-1]['d'] if bars else '无'}，尚未覆盖 {through} 收盘。"
+            bars_by_symbol[symbol] = bars
+        except ValueError as exc:
+            history_notes[symbol] = str(exc)
+            bars_by_symbol[symbol] = []
 
     # Rules read the bar series, not the `live` scalar, so today's session bar has to be
     # in the series for an intraday trigger to show up. Fetch US prints in ONE batched
@@ -1497,6 +1511,8 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
         symbol
         for symbol in symbols
         if market_of(symbol) == "us"
+        and symbol not in history_notes
+        and unfinished_session(symbol) is not None
         and (not bars_by_symbol.get(symbol) or bars_by_symbol[symbol][-1]["d"] < session)
     ]
     session_bars = open_session_bars(sorted(set(us_pending)), when_closed=True) if us_pending else {}
@@ -1510,9 +1526,9 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
         series = bars_by_symbol.get(item["symbol"]) or []
         if market_of(item["symbol"]) == "us":
             series = append_open_bar(series, session_bars.get(bar_key(item["symbol"])))
-        else:
+        elif item["symbol"] not in history_notes and unfinished_session(item["symbol"]) is not None:
             series = append_open_bar(series, chart_session_bar(item["symbol"], series))
-        stats = _measure(series, live, item["symbol"])
+        stats = _measure(series, live, item["symbol"]) if item["symbol"] not in history_notes else None
         vol = stats["vol"] if stats else None
         prepared.append(
             {
@@ -1528,6 +1544,7 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
                 "stop_price": None if stop is None or stop.stop_price is None else float(stop.stop_price),
                 "stop_qty": None if stop is None or stop.stop_qty is None else float(stop.stop_qty),
                 "stats": stats,
+                "history_note": history_notes.get(item["symbol"]),
                 "last": live if live else (stats["price"] if stats else None),
             }
         )
@@ -1576,13 +1593,13 @@ def build_holdings_advice(db: Session, portfolio_id: int = 1) -> dict:
                     "ticker": row["ticker"],
                     "name": row["name"],
                     "last": row["last"],
-                    "stage": "无日线",
+                    "stage": "日线待补齐",
                     "tone": "neutral",
-                    "headline": "没有拉到足够的日线。",
+                    "headline": row["history_note"] or "没有足够的已存日线，暂不生成信号。",
                     "sections": [],
                     "stop_price": row["stop_price"],
                     "stop_hit": False,
-                    "lines": ["没有拉到足够的日线，均线、波动和 VWAP 都算不了。"],
+                    "lines": [row["history_note"] or "没有足够的已存日线，均线、波动和 VWAP 暂不可用。"],
                     "metrics": _metrics(None, row, pe, us10y),
                 }
             )
@@ -2175,7 +2192,8 @@ def build_indicator_history(
     """
     from app.core.database import SessionLocal
     from app.services.bars import append_open_bar, chart_session_bar, chart_since
-    from app.services.price_history import history_version, unfinished_session, uses_market_store
+    from app.services.indicator_history_cache import cached_history_points
+    from app.services.price_history import history_through, history_version, unfinished_session, uses_market_store
 
     limit = max(20, min(int(limit or 40), 80))
     since = chart_since().isoformat()
@@ -2185,51 +2203,34 @@ def build_indicator_history(
     market_history = uses_market_store(symbol)
     db = SessionLocal()
     try:
-        source_version = history_version(db, symbol) if market_history else None
-        bars = _load_bars(symbol, full_market=True, db=db)
-        if not market_history:
-            source_version = history_version(db, symbol)
+        bars = _load_bars(symbol, full_market=True, db=db, fetch_missing=False)
+        source_version = history_version(db, symbol)
+        completed_count = len(bars)
+        through = history_through(symbol).isoformat()
+        history_pending = not bars or bars[-1]["d"] < through
+        history_note = ""
+        if history_pending:
+            latest = bars[-1]["d"] if bars else "无"
+            action = "全市场数据库尚待更新" if market_history else "历史日线正在后台补齐，可稍后刷新"
+            history_note = f"已存日线仅到 {latest}，尚未覆盖 {through} 收盘；{action}。图中仅展示已有数据，不代表最新交易信号。"
+        live_day = unfinished_session(symbol)
+        if newest and live_day is not None and not history_pending:
+            live_bar = chart_session_bar(symbol, bars) if fetch_session_bar else session_bar
+            if not live_bar or str(live_bar.get("d") or "")[:10] != live_day.isoformat():
+                live_bar = None
+            bars = append_open_bar(bars, live_bar)
+        eligible = [
+            index
+            for index, bar in enumerate(bars)
+            if index >= 20 and since <= str(bar["d"])[:10] and (not cutoff or str(bar["d"])[:10] < cutoff)
+        ]
+        page = eligible[-limit:]
+        points = cached_history_points(
+            db, symbol, bars, page, since, completed_count=completed_count,
+            source="market_bar" if market_history else "daily_bar", version=INDICATOR_COLUMNS_VERSION,
+        )
     finally:
         db.close()
-    live_day = unfinished_session(symbol) if market_history else None
-    if newest and (not market_history or live_day is not None):
-        live_bar = chart_session_bar(symbol, bars) if fetch_session_bar else session_bar
-        if market_history and (not live_bar or str(live_bar.get("d") or "")[:10] != live_day.isoformat()):
-            live_bar = None
-        bars = append_open_bar(bars, live_bar)
-    eligible = [
-        index
-        for index, bar in enumerate(bars)
-        if index >= 20 and since <= str(bar["d"])[:10] and (not cutoff or str(bar["d"])[:10] < cutoff)
-    ]
-    page = eligible[-limit:]
-    points = []
-    for index in page:
-        # 300 bars are enough: the longest lookback is 120 days, and MACD, RSI and ATR
-        # settle to the same four decimals. The whole history cost a minute on old names.
-        stats = _measure(bars[max(0, index - 299) : index + 1], None, symbol, with_conditions=True)
-        if stats:
-            points.append(_history_point(stats))
-    # Imported here because ak_backtest imports this module.
-    from app.services.ak_backtest import advice_marks
-
-    advice = advice_marks(symbol, bars, since)
-    day_index = {str(bar["d"])[:10]: index for index, bar in enumerate(bars)}
-
-    def sells_at(index: int) -> list[dict]:
-        return _sell_strategies(bars[max(0, index - 139) : index + 1]) if index >= 24 else []
-
-    for point in points:
-        index = day_index.get(point["date"])
-        sells = sells_at(index) if index is not None else []
-        before_ready = {pack["id"] for pack in sells_at(index - 1) if pack["ready"]} if index else set()
-        # A sell rule is marked on the day it turns ready. The day before is read from the
-        # stored bars, so the mark is the same on every page.
-        fresh = [pack["name"] for pack in sells if pack["ready"] and pack["id"] not in before_ready]
-        point["sells"] = sells
-        point["advice"] = list(advice.get(point["date"], []))
-        if fresh:
-            point["advice"].append({"side": "S", "kind": "rule", "rule": "、".join(fresh), "reason": "卖出规则成立"})
     ticker = symbol.split(":")[-1]
     recent = points[-30:]
     return {
@@ -2240,7 +2241,9 @@ def build_indicator_history(
         "since": since,
         "before": points[0]["date"] if points else None,
         "has_more": len(eligible) > len(page),
+        "history_pending": history_pending,
+        "history_note": history_note,
         "points": points,
-        "brief": _trend_brief(bars, recent, ticker, _symbol_pe(symbol)) if newest else None,
+        "brief": _trend_brief(bars, recent, ticker, _symbol_pe(symbol)) if newest and not history_pending else None,
     }
 

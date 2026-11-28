@@ -248,7 +248,7 @@ def _yf_bars(symbol: str) -> list[dict]:
     import yfinance as yf
 
     frame = _run_yahoo(
-        lambda: yf.Ticker(yahoo).history(period="2y", auto_adjust=False, actions=False),
+        lambda: yf.Ticker(yahoo).history(period="2y", auto_adjust=True, actions=False),
         symbol,
     )
     if frame is None:
@@ -499,6 +499,7 @@ def _yf_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
                 low=cell("Low"),
                 volume=cell("Volume"),
             )
+            out[symbol]["bar_date"] = closes.index[-1].date().isoformat()
         except Exception as exc:
             logger.warning("YFinance 行情解析失败 %s: %s", symbol, exc)
     return out
@@ -721,7 +722,7 @@ def _longbridge_bars(symbol: str) -> list[dict]:
         candles = ctx.history_candlesticks_by_offset(
             _lb_symbol(symbol),
             Period.Day,
-            AdjustType.NoAdjust,
+            AdjustType.ForwardAdjust,
             False,
             400,
         )
@@ -758,7 +759,13 @@ def _incomplete(quote: dict | None) -> bool:
     return not quote or quote.get("price") is None
 
 
-def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
+def fetch_quotes(symbols: list[str], *, force: bool = False) -> dict[str, dict[str, Any]]:
+    from app.services.quote_cache import cached_quotes
+
+    return cached_quotes(symbols, _fetch_quotes_uncached, force=force)
+
+
+def _fetch_quotes_uncached(symbols: list[str]) -> dict[str, dict[str, Any]]:
     """US live quotes from Sina then Tencent. YFinance only fills the misses."""
     out: dict[str, dict[str, Any]] = {symbol: {} for symbol in symbols}
     us = [symbol for symbol in symbols if market_of(symbol) == "us"]
@@ -780,7 +787,23 @@ def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
                         out[symbol] = quote
             except Exception as exc:
                 logger.warning("YFinance 行情失败: %s", exc)
+    from app.services.bars import cn_session_closed, hk_session_closed
+    from app.services.price_history import unfinished_session
+    from app.services.market import _fetch_cn_hk_quotes
+
+    live_local = [
+        symbol for symbol in local
+        if (market_of(symbol) == "cn" and (not cn_session_closed() or unfinished_session(symbol) is not None))
+        or (market_of(symbol) == "hk" and not hk_session_closed())
+    ]
+    if live_local:
+        try:
+            out.update(_fetch_cn_hk_quotes(live_local))
+        except Exception as exc:
+            logger.warning("Tencent local quotes failed: %s", exc)
     for symbol in local:
+        if not _incomplete(out.get(symbol)):
+            continue
         try:
             out[symbol] = _ak_quote(symbol)
         except Exception as exc:
@@ -796,6 +819,12 @@ def fetch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
         for symbol, quote in filled.items():
             if not _incomplete(quote):
                 out[symbol] = quote
+    missing_local = [symbol for symbol in local if symbol not in live_local and _incomplete(out.get(symbol))]
+    if missing_local:
+        try:
+            out.update({symbol: quote for symbol, quote in _fetch_cn_hk_quotes(missing_local).items() if not _incomplete(quote)})
+        except Exception as exc:
+            logger.warning("Tencent local quote fallback failed: %s", exc)
     return out
 
 

@@ -1,6 +1,7 @@
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,7 +10,8 @@ class Settings(BaseSettings):
 
     database_url: str = "mysql+pymysql://stock:stockledger123@127.0.0.1:3306/stock_ledger"
     cors_origins: str = "http://localhost:9999,http://127.0.0.1:9999,http://localhost:5173,http://127.0.0.1:5173"
-    auth_session_hours: int = Field(default=8, ge=1, le=168)
+    auth_session_hours: int = Field(default=48, ge=1, le=168)
+    auth_session_max_days: int = Field(default=14, ge=1, le=90)
     auth_cookie_secure: bool = False
     quote_cache_seconds: int = 60
     # Backward-compatible environment flag. MARKET_REFRESH_ENABLED takes
@@ -22,12 +24,27 @@ class Settings(BaseSettings):
     base_currency: str = "USD"
     # Shared only with the Grok Bot that is allowed to write news.
     news_ingest_token: str = ""
+    research_tools_dir: str = ""
+    research_ai_base_url: str = "https://zorv.cc/v1"
+    research_ai_model: str = "gpt-6.1-sol"
+    research_ai_api: Literal["responses", "chat_completions"] = "responses"
+    research_ai_api_key: SecretStr = SecretStr("")
+    research_ai_timeout_seconds: int = Field(default=90, ge=10, le=180)
+    research_ai_max_output_tokens: int = Field(default=6000, ge=512, le=12000)
+    tradingagents_tools_dir: str = ""
+    tradingagents_timeout_seconds: int = Field(default=900, ge=60, le=1800)
+    tradingagents_max_output_tokens: int = Field(default=2048, ge=512, le=4096)
+    tradingagents_max_model_calls: int = Field(default=24, ge=12, le=40)
     # Held-position intraday monitor. Empty DingTalk URL keeps collection enabled
     # while notifications stay off.
     indicator_monitor_enabled: bool = True
     indicator_monitor_seconds: int = 60
     dingtalk_webhook_url: str = ""
     dingtalk_secret: str = ""
+    data_monitor_enabled: bool = True
+    data_monitor_seconds: int = Field(default=60, ge=30, le=600)
+    data_monitor_failure_threshold: int = Field(default=3, ge=1, le=20)
+    data_monitor_close_grace_minutes: int = Field(default=90, ge=0, le=360)
     # AkShare is the default A-share/HK source. US history and live quotes use YFinance.
     enable_eastmoney_patch: bool = False
     max_workers: int = 4

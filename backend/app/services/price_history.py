@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models.entities import DailyBar
+from app.models.entities import DailyBar, MarketBar, MarketSymbol
 from app.services import market_bars
 from app.services.market_scope import market_of
 from app.services.symbols import split_symbol
@@ -24,15 +26,82 @@ def uses_market_store(symbol: str) -> bool:
     )
 
 
-def load_history_bars(db: Session, symbol: str, *, end: date | None = None) -> list[dict]:
+def history_through(symbol: str) -> date:
+    from app.services.bars import frozen_through, hk_frozen
+
+    market = market_of(symbol)
+    return market_bars.last_session(market) if market in {"cn", "us"} else hk_frozen() if market == "hk" else frozen_through()
+
+
+def load_history_bars(
+    db: Session, symbol: str, *, end: date | None = None, fetch_missing: bool = True,
+) -> list[dict]:
     if uses_market_store(symbol):
         bars = market_bars.load_market_bars(db, symbol, end=end)
         if not bars:
             raise ValueError(f"全市场数据库中没有 {symbol} 的已收盘日线，请先回填数据")
         return bars
-    from app.services.bars import load_symbol_bars
+    from app.services.bars import _read_stored, bar_key, load_symbol_bars
 
+    if not fetch_missing:
+        through = history_through(symbol)
+        if end is not None:
+            through = min(through, end)
+        bars = [bar for bar in _read_stored(db, bar_key(symbol)) if bar["d"] <= through.isoformat()]
+        if not bars or bars[-1]["d"] < through.isoformat():
+            from app.services.bar_archive import request_bar_archive
+
+            request_bar_archive(symbol, through)
+        return bars
     return load_symbol_bars(db, symbol)
+
+
+def load_history_closes(
+    db: Session, symbols: list[str], start: date, end: date | None = None,
+) -> dict[str, dict[str, Decimal]]:
+    """Batch-read completed closes without fetching or changing the stored history."""
+    from app.services.bars import bar_key
+
+    result = {symbol: {} for symbol in symbols}
+    market_keys: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    daily_keys: dict[str, list[str]] = defaultdict(list)
+    completed: dict[str, date] = {}
+    for symbol in result:
+        market = market_of(symbol)
+        if market not in completed:
+            completed[market] = history_through(symbol)
+        if uses_market_store(symbol):
+            market_keys[market][market_bars.store_key(market, symbol)].append(symbol)
+        else:
+            daily_keys[bar_key(symbol)].append(symbol)
+
+    for market, keys in market_keys.items():
+        through = min(end, completed[market]) if end is not None else completed[market]
+        rows = db.execute(
+            select(MarketSymbol.symbol, MarketBar.bar_date, MarketBar.close)
+            .join(MarketBar, MarketBar.symbol_id == MarketSymbol.id)
+            .where(
+                MarketSymbol.market == market, MarketSymbol.symbol.in_(keys),
+                MarketBar.bar_date >= start, MarketBar.bar_date <= through,
+            )
+        ).all()
+        for key, day, close in rows:
+            if close > 0:
+                for symbol in keys[key]:
+                    result[symbol][day.isoformat()] = close
+
+    if daily_keys:
+        through = max(min(end, day) if end is not None else day for day in completed.values())
+        rows = db.execute(
+            select(DailyBar.symbol, DailyBar.bar_date, DailyBar.close)
+            .where(DailyBar.symbol.in_(daily_keys), DailyBar.bar_date >= start, DailyBar.bar_date <= through)
+        ).all()
+        for key, day, close in rows:
+            if close > 0:
+                for symbol in daily_keys[key]:
+                    if day <= completed[market_of(symbol)]:
+                        result[symbol][day.isoformat()] = close
+    return result
 
 
 def unfinished_session(symbol: str, *, through: date | None = None) -> date | None:

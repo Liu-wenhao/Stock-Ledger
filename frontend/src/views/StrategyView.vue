@@ -14,7 +14,7 @@ import {
   SafetyOutlined,
 } from '@ant-design/icons-vue'
 import { message } from 'ant-design-vue'
-import { fetchTradingStrategy, fetchStrategyEngine, fetchBacktest, fetchBacktestCandles, updateHoldingSleeve } from '@/api/portfolio'
+import { fetchTradingStrategy, fetchStrategyRules, fetchStrategyEngine, fetchBacktest, fetchBacktestCandles, updateHoldingSleeve } from '@/api/portfolio'
 import { useTheme } from '@/composables/useTheme'
 import { formatMoney, formatPct, formatQty, pnlClass, tickerOf } from '@/utils/format'
 
@@ -44,7 +44,7 @@ const sectionHeading = computed(() => ({
 }[props.section] || {}))
 
 const data = ref(null)
-const loading = ref(true)
+const loading = ref(props.section !== 'backtest')
 const error = ref('')
 const localRange = ref([dayjs().subtract(1, 'month'), dayjs()])
 const range = computed({
@@ -479,10 +479,12 @@ function sellTradeRoute(position) {
 
 async function load() {
   const token = ++loadToken
-  loading.value = true
+  loading.value = props.section !== 'backtest'
   error.value = ''
   try {
-    const result = await fetchTradingStrategy(rangeParams())
+    const result = props.section === 'backtest'
+      ? { rules: await fetchStrategyRules() }
+      : await fetchTradingStrategy({ ...rangeParams(), section: props.section })
     if (token !== loadToken) return
     data.value = result
     digestStamp.value = dayjs().format('YYYY-MM-DD HH:mm')
@@ -1477,7 +1479,7 @@ watch(() => props.reviewRange, () => {
   backtest.value = null
   backtestError.value = ''
   klineOpen.value = false
-  load()
+  if (props.section !== 'backtest') load()
 })
 
 watch(backtestSettings, () => {
@@ -1540,11 +1542,12 @@ onUnmounted(() => {
 
     <a-spin :spinning="loading">
       <a-alert v-if="error" type="error" :message="error" show-icon class="err" />
+      <a-alert v-if="data?.warnings?.length" type="warning" message="部分历史数据待补齐" show-icon class="err"><template #description><div v-for="warning in data.warnings" :key="warning">{{ warning }}</div></template></a-alert>
       <div v-if="loading && !data" class="loading-panel">
         <a-skeleton active :paragraph="{ rows: 6 }" />
       </div>
 
-      <template v-if="data">
+      <template v-if="data || props.section === 'backtest'">
         <template v-if="planningMode">
         <div v-show="!compactLayout || planningTab === 'digest'" class="planning-pane">
         <section class="strategy-hero">

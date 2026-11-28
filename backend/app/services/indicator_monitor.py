@@ -106,6 +106,8 @@ def _ready_state(
     stop: PositionStop | None,
     previous: IndicatorTrendCache | None,
 ) -> tuple[dict[str, str], list[str]]:
+    if payload.get("history_pending"):
+        return {}, []
     points = payload.get("points") or []
     if not points:
         return {}, []
@@ -162,14 +164,41 @@ def _state(raw: str | None) -> dict[str, str]:
 
 
 def _transition_labels(current: dict[str, str], notified: dict[str, str]) -> list[str]:
-    labels = [current[key] for key in current if key not in notified]
+    labels = [label for key, label in current.items() if notified.get(key) != label]
     for key, old_label in notified.items():
-        if key in current or not key.startswith(("buy:", "sell:")):
+        if key in current:
             continue
-        name = old_label.split("：", 1)[-1]
-        side = "买入/加仓规则" if key.startswith("buy:") else "卖出规则"
-        labels.append(f"{side}由成立变为消失：{name}")
+        if key.startswith(("buy:", "sell:")):
+            name = old_label.split("：", 1)[-1]
+            side = "买入/加仓规则" if key.startswith("buy:") else "卖出规则"
+            labels.append(f"{side}由成立变为消失：{name}")
+        else:
+            labels.append(f"信号已消失：{old_label}")
     return labels
+
+
+def _latest_price_label(point: dict) -> str:
+    try:
+        price = float(point.get("close"))
+    except (TypeError, ValueError):
+        return "—（—）"
+    if not math.isfinite(price) or price <= 0:
+        return "—（—）"
+    try:
+        change = float(point.get("day_change_percent"))
+    except (TypeError, ValueError):
+        change = math.nan
+    if not math.isfinite(change):
+        try:
+            previous = float(point.get("prev_close"))
+            change = (price / previous - 1) * 100 if math.isfinite(previous) and previous > 0 else math.nan
+        except (TypeError, ValueError):
+            change = math.nan
+    if not math.isfinite(change):
+        return f"{price:.2f}（—）"
+    change = round(change, 2)
+    percent = f"{change:+.2f}%" if change else "0.00%"
+    return f"{price:.2f}（{percent}）"
 
 
 def _signal_message(symbol: str, name: str | None, payload: dict, labels: list[str]) -> tuple[str, str]:
@@ -178,7 +207,7 @@ def _signal_message(symbol: str, name: str | None, payload: dict, labels: list[s
     content = [
         f"**{name or symbol}** `{symbol}`",
         f"- 时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
-        f"- 最新价：{float(point.get('close') or 0):.2f}",
+        f"- 最新价：{_latest_price_label(point)}",
     ]
     if point.get("rsi") is not None:
         content.append(f"- RSI(14)：{point['rsi']}")
@@ -227,6 +256,9 @@ def _refresh_symbol(symbol: str, session_bar: dict | None) -> None:
             session_bar=session_bar,
             fetch_session_bar=False,
         )
+        if payload.get("history_pending"):
+            _record_error(symbol, "已归档日线待补齐，暂不使用过期历史生成实时信号")
+            return
         points = payload.get("points") or []
         if not points:
             _record_error(symbol, "指标计算没有返回数据点")
@@ -237,7 +269,6 @@ def _refresh_symbol(symbol: str, session_bar: dict | None) -> None:
         try:
             row = db.get(IndicatorTrendCache, symbol)
             was_error = bool(row and row.error_notified)
-            old_notified = _state(row.notified_state_json if row else None)
             stop = (
                 db.query(PositionStop)
                 .filter(
@@ -247,7 +278,6 @@ def _refresh_symbol(symbol: str, session_bar: dict | None) -> None:
                 .one_or_none()
             )
             current, _all_labels = _ready_state(payload, stop, row)
-            transition_labels = _transition_labels(current, old_notified)
             if row is None:
                 row = IndicatorTrendCache(symbol=symbol)
                 db.add(row)
@@ -265,27 +295,20 @@ def _refresh_symbol(symbol: str, session_bar: dict | None) -> None:
             if was_error and dingtalk.configured():
                 dingtalk.send_markdown(
                     f"{meta.name if meta and meta.name else symbol} 指标采集恢复",
-                    f"`{symbol}` 已恢复每分钟指标采集，最新价 {price:.2f}。",
+                    f"`{symbol}` 已恢复每分钟指标采集，最新价 {_latest_price_label(point)}。",
                 )
-            if transition_labels and dingtalk.configured():
-                title, content = _signal_message(
-                    symbol,
-                    meta.name if meta else None,
-                    payload,
-                    transition_labels,
-                )
-                if dingtalk.send_markdown(title, content):
-                    row.notified_state_json = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
-                    db.commit()
-            else:
-                # Track signals disappearing so the next genuine transition can alert again.
-                row.notified_state_json = json.dumps(
-                    {key: value for key, value in old_notified.items() if key in current},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-                if not dingtalk.configured():
-                    row.notified_state_json = row.signal_state_json
+            if dingtalk.configured():
+                db.refresh(row, with_for_update=True)
+                transition_labels = _transition_labels(current, _state(row.notified_state_json))
+                if transition_labels:
+                    title, content = _signal_message(
+                        symbol,
+                        meta.name if meta else None,
+                        payload,
+                        transition_labels,
+                    )
+                    if dingtalk.send_markdown(title, content):
+                        row.notified_state_json = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
                 db.commit()
         finally:
             db.close()
@@ -332,8 +355,6 @@ def prime_indicator_caches() -> int:
                 row.snapshot_at = datetime.utcnow()
                 row.last_price = Decimal(str(float(point.get("close") or 0)))
                 row.signal_state_json = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
-                # Priming historical state must not emit stale signals on the next minute.
-                row.notified_state_json = row.signal_state_json
                 row.error_count = 0
                 row.last_error = None
                 row.error_notified = 0
@@ -369,7 +390,7 @@ def run_indicator_cycle(now: datetime | None = None) -> int:
         if key in live:
             continue
         try:
-            live[key] = chart_session_bar(symbol, _load_bars(symbol, full_market=True))
+            live[key] = chart_session_bar(symbol, _load_bars(symbol, full_market=True, fetch_missing=False))
         except Exception:
             live[key] = None
     for symbol in active:

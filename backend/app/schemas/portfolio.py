@@ -448,6 +448,7 @@ class ReviewOpenPosition(BaseModel):
 
 
 class ReviewResponse(BaseModel):
+    warnings: list[str] = Field(default_factory=list)
     meta: ReviewMeta
     capital: ReviewCapital
     behavior: ReviewBehavior
@@ -596,6 +597,16 @@ class AdviceMark(BaseModel):
     reason: str = ""
 
 
+class IndicatorTrade(BaseModel):
+    id: int
+    side: Literal["Buy", "Sell", "Dividend"]
+    qty: float
+    fill_price: float
+    commission: float = 0
+    closing_time: datetime
+    notes: str | None = None
+
+
 class IndicatorPoint(BaseModel):
     date: str
     open: float | None = None
@@ -636,6 +647,9 @@ class IndicatorPoint(BaseModel):
     strategies: list[StrategySignal] = Field(default_factory=list)
     sells: list[StrategySignal] = Field(default_factory=list)
     advice: list[AdviceMark] = Field(default_factory=list)
+    trades: list[IndicatorTrade] = Field(default_factory=list)
+    position_qty: float = 0
+    position_avg_cost: float | None = None
 
 
 class TrendBrief(BaseModel):
@@ -653,6 +667,8 @@ class IndicatorHistory(BaseModel):
     since: str | None = None
     before: str | None = None
     has_more: bool = False
+    history_pending: bool = False
+    history_note: str = ""
     points: list[IndicatorPoint] = Field(default_factory=list)
     brief: TrendBrief | None = None
 
@@ -660,6 +676,8 @@ class IndicatorHistory(BaseModel):
 class SentimentBreadth(BaseModel):
     key: str = ""
     pair: str = ""
+    session_date: str | None = None
+    phase: str = ""
     universe: str
     count: int = 0
     advancers: int = 0
@@ -716,6 +734,7 @@ class MarketSentiment(BaseModel):
 
 class BreadthHistoryPoint(BaseModel):
     date: str
+    phase: str = "pm"
     advancers: int = 0
     decliners: int = 0
     unchanged: int = 0
@@ -726,6 +745,7 @@ class BreadthHistoryPoint(BaseModel):
 
 
 class BreadthHistory(BaseModel):
+    book: str = ""
     universe: str
     basis: str
     note: str = ""

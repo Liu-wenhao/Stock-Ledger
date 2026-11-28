@@ -462,6 +462,7 @@ onUnmounted(() => {
     <template v-if="activeTab === 'summary'">
     <a-spin :spinning="loading">
       <a-alert v-if="error" type="error" :message="error" show-icon class="err" />
+      <a-alert v-if="data?.warnings?.length" type="warning" message="部分历史数据待补齐" show-icon class="err"><template #description><div v-for="warning in data.warnings" :key="warning">{{ warning }}</div></template></a-alert>
       <div v-if="loading && !data" class="loading-panel">
         <a-skeleton active :paragraph="{ rows: 5 }" />
       </div>

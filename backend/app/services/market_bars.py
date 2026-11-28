@@ -4,9 +4,13 @@ The backfill reads each name's forward-adjusted (qfq) history once through
 AkShare (Sina). After that the close snapshot adds one row per name, so the
 share of names above MA20 comes from stored closes and needs no request per name.
 
-Sina's list `settlement` / `preclose` is also forward-adjusted. When that value
-disagrees with the stored previous close, that name's history is rewritten —
-usually a new ex-dividend or split. The backfill starts from today's list, so
+For A-shares, Sina's list `settlement` is forward-adjusted. When that value
+disagrees with the stored previous close, that name's qfq history is rewritten
+after today's snapshot is saved — usually a new ex-dividend or split.
+
+US list `preclose` / Eastmoney `f18` are not forward-adjusted, so the US close
+snapshot never uses list prev_close to trigger a rewrite. Today's as-traded
+print is the tip of the qfq series. The backfill starts from today's list, so
 names delisted earlier are absent.
 """
 
@@ -212,29 +216,28 @@ def sync_symbols(db: Session, market: str, prices: list[dict]) -> dict[str, int]
     return known
 
 
-def _history(market: str, symbol: str, start: date, end: date) -> list[HistoryBar]:
-    """Completed sessions: date, qfq close, shares, turnover, open, high, low."""
-    import akshare as ak
+def _history_rows_from_frame(frame, start: date, end: date) -> list[HistoryBar]:
+    """Map an OHLCV frame with a date column into HistoryBar rows inside [start, end]."""
     import pandas as pd
 
-    if market == "cn":
-        frame = ak.stock_zh_a_daily(
-            symbol=symbol,
-            start_date=start.strftime("%Y%m%d"),
-            end_date=end.strftime("%Y%m%d"),
-            adjust="qfq",
-        )
-    else:
-        # Sina's US file has no date filter. It returns the whole listing history.
-        frame = ak.stock_us_daily(symbol=symbol, adjust="qfq")
     if frame is None or len(frame) == 0:
         return []
-    days = pd.to_datetime(frame["date"]).dt.date.tolist()
-    closes = pd.to_numeric(frame["close"], errors="coerce").tolist()
-    volumes = pd.to_numeric(frame["volume"], errors="coerce").tolist()
-    amounts = pd.to_numeric(frame["amount"], errors="coerce").tolist() if "amount" in frame.columns else None
+    data = frame.copy()
+    if "date" not in {str(column).lower() for column in data.columns}:
+        data = data.reset_index()
+        first = data.columns[0]
+        if str(first).lower() in {"date", "datetime", "index"} or hasattr(data[first], "dt"):
+            data = data.rename(columns={first: "date"})
+    rename = {column: str(column).lower() for column in data.columns}
+    data = data.rename(columns=rename)
+    if "date" not in data.columns or "close" not in data.columns:
+        return []
+    days = pd.to_datetime(data["date"]).dt.date.tolist()
+    closes = pd.to_numeric(data["close"], errors="coerce").tolist()
+    volumes = pd.to_numeric(data["volume"], errors="coerce").tolist() if "volume" in data.columns else [0] * len(data)
+    amounts = pd.to_numeric(data["amount"], errors="coerce").tolist() if "amount" in data.columns else None
     ohlc = [
-        pd.to_numeric(frame[column], errors="coerce").tolist() if column in frame.columns else [None] * len(frame)
+        pd.to_numeric(data[column], errors="coerce").tolist() if column in data.columns else [None] * len(data)
         for column in ("open", "high", "low")
     ]
     rows: list[HistoryBar] = []
@@ -251,6 +254,51 @@ def _history(market: str, symbol: str, start: date, end: date) -> list[HistoryBa
         opening, high, low = (_price(values[index]) for values in ohlc)
         rows.append((day, round(float(close), 4), shares, amount, opening, high, low))
     return rows
+
+
+def _us_yahoo_history(symbol: str, start: date, end: date) -> list[HistoryBar]:
+    """Single-name forward-adjusted fallback when Sina US qfq is empty or broken."""
+    try:
+        import yfinance as yf
+    except Exception:
+        return []
+    ticker = (symbol or "").strip().upper().replace("_", "-")
+    if not ticker:
+        return []
+    try:
+        frame = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=(end + timedelta(days=1)).isoformat(),
+            auto_adjust=True,
+            actions=False,
+        )
+    except Exception:
+        return []
+    return _history_rows_from_frame(frame, start, end)
+
+
+def _history(market: str, symbol: str, start: date, end: date) -> list[HistoryBar]:
+    """Completed sessions: date, qfq close, shares, turnover, open, high, low."""
+    import akshare as ak
+
+    if market == "cn":
+        frame = ak.stock_zh_a_daily(
+            symbol=symbol,
+            start_date=start.strftime("%Y%m%d"),
+            end_date=end.strftime("%Y%m%d"),
+            adjust="qfq",
+        )
+        return _history_rows_from_frame(frame, start, end)
+
+    # Sina's US file has no date filter. It returns the whole listing history.
+    try:
+        frame = ak.stock_us_daily(symbol=symbol, adjust="qfq")
+        rows = _history_rows_from_frame(frame, start, end)
+    except Exception:
+        rows = []
+    if rows:
+        return rows
+    return _us_yahoo_history(symbol, start, end)
 
 
 def _read(market: str, symbol: str, start: date, end: date, gap: float) -> tuple[str, list, str]:
@@ -598,12 +646,13 @@ def close_sums(db: Session, market: str, before: date, count: int = 19, window: 
 def append_session(db: Session, market: str, day: date, prices: list[dict]) -> int:
     """Store one finished session from the close snapshot.
 
-    Today's last print equals the forward-adjusted close for the latest day, so it
-    is written as-is. When the list's previous close disagrees with the stored bar,
-    that name's full qfq history is rewritten first.
+    Today's last print is the tip of the forward-adjusted series, so it is written
+    as-is. For A-shares, when Sina's qfq previous close disagrees with the stored
+    bar, that name's full qfq history is rewritten after today's snapshot is saved.
+    US list prev_close is not qfq and never triggers a rewrite.
     """
     ids = sync_symbols(db, market, prices)
-    stored_prev = previous_closes(db, market, day)
+    stored_prev = previous_closes(db, market, day) if market == "cn" else {}
     reload: list[str] = []
     rows = []
     touched = []
@@ -613,10 +662,11 @@ def append_session(db: Session, market: str, day: date, prices: list[dict]) -> i
         price = item.get("price")
         if ident is None or not price or price <= 0:
             continue
-        prev = item.get("prev_close")
-        known = stored_prev.get(key)
-        if prev and known is not None and not _same_close(known, float(prev)):
-            reload.append(key)
+        if market == "cn":
+            prev = item.get("prev_close")
+            known = stored_prev.get(key)
+            if prev and known is not None and not _same_close(known, float(prev)):
+                reload.append(key)
         amount = item.get("amount")
         rows.append(
             {
@@ -631,24 +681,25 @@ def append_session(db: Session, market: str, day: date, prices: list[dict]) -> i
             }
         )
         touched.append(ident)
+    if not rows and not reload:
+        return 0
+    if rows:
+        db.execute(_upsert_bars(db), rows)
+        for start in range(0, len(touched), 2000):
+            db.execute(
+                update(MarketSymbol)
+                .where(
+                    MarketSymbol.id.in_(touched[start : start + 2000]),
+                    MarketSymbol.fetch_state == "ok",
+                    MarketSymbol.bars_through < day,
+                )
+                .values(bars_through=day)
+            )
+        db.commit()
     if reload:
         unique = list(dict.fromkeys(reload))
         _log(f"{market} {len(unique)} 只昨收与库中不一致，重拉前复权历史")
         refresh_symbols(db, market, unique)
-    if not rows:
-        return 0
-    db.execute(_upsert_bars(db), rows)
-    for start in range(0, len(touched), 2000):
-        db.execute(
-            update(MarketSymbol)
-            .where(
-                MarketSymbol.id.in_(touched[start : start + 2000]),
-                MarketSymbol.fetch_state == "ok",
-                MarketSymbol.bars_through < day,
-            )
-            .values(bars_through=day)
-        )
-    db.commit()
     return len(rows)
 
 

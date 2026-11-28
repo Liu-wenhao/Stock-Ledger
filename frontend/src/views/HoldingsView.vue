@@ -80,6 +80,9 @@ const subTab = ref('positions')
 const keyword = ref('')
 const loading = ref(false)
 const data = ref({ items: [], total_market_value: 0, cash: 0 })
+let holdingsLoadToken = 0
+let holdingsRefreshBusy = false
+let holdingStopTimer
 const tableScrollY = useTableScrollY(420)
 const viewportWidth = ref(window.innerWidth)
 const tableScroll = computed(() => ({
@@ -129,6 +132,27 @@ const addPositionForm = reactive({
   targetPnlPct: null,
   stopPrice: null,
 })
+const targetPnlNegative = ref(false)
+const targetPnlInput = computed({
+  get: () => {
+    const value = addPositionForm.targetPnlPct
+    return viewportWidth.value > 560 || value == null ? value : Math.abs(value)
+  },
+  set: (value) => {
+    if (value == null) {
+      addPositionForm.targetPnlPct = null
+      return
+    }
+    const number = Number(value)
+    if (viewportWidth.value > 560) {
+      targetPnlNegative.value = number < 0
+      addPositionForm.targetPnlPct = number
+      return
+    }
+    if (number < 0) targetPnlNegative.value = true
+    addPositionForm.targetPnlPct = targetPnlNegative.value ? -Math.abs(number) : Math.abs(number)
+  },
+})
 
 const SIDE_LABELS = {
   Buy: '买入',
@@ -170,25 +194,39 @@ function sortByNumber(key) {
 
 
 async function load({ silent = false } = {}) {
+  const token = ++holdingsLoadToken
+  const market = store.market
+  const tab = subTab.value
+  const query = keyword.value
   if (!silent) loading.value = true
   try {
-    const isClosed = subTab.value === 'closed'
-    const isCumulative = subTab.value === 'cumulative'
-    data.value = await fetchHoldings({
+    const isClosed = tab === 'closed'
+    const isCumulative = tab === 'cumulative'
+    const result = await fetchHoldings({
       view: isClosed ? 'closed' : isCumulative ? 'cumulative' : 'positions',
-      q: keyword.value || undefined,
+      q: query || undefined,
       sort_by: sortState.field || undefined,
       sort_order: sortState.order || undefined,
     })
+    if (token !== holdingsLoadToken || market !== store.market || tab !== subTab.value) return
+    data.value = result
+    if (tab === 'positions') syncTrendScope(result.items || [], !query)
     if (!silent && subTab.value === 'positions') loadIndicators()
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && token === holdingsLoadToken) loading.value = false
   }
 }
 
-async function autoRefreshQuotes() {
-  if (loading.value || !isMarketOpen(store.market)) return
-  await load({ silent: true })
+async function autoRefreshQuotes({ allowClosed = false } = {}) {
+  if (loading.value || holdingsRefreshBusy || document.hidden) return
+  if (!allowClosed && !isMarketOpen(store.market)) return
+  holdingsRefreshBusy = true
+  try {
+    await load({ silent: true })
+  } catch {
+  } finally {
+    holdingsRefreshBusy = false
+  }
 }
 
 function tradeInCycle(t, startMs, endMs) {
@@ -883,7 +921,10 @@ function holdingStopMark(record) {
 }
 
 const stopModalOpen = ref(false)
-const stopModalRecord = ref(null)
+const stopModalSymbol = ref('')
+const stopModalRecord = computed(() =>
+  (data.value.items || []).find((row) => row.symbol === stopModalSymbol.value && toNumber(row.quantity) > 0) || null,
+)
 const stopModalSaving = ref(false)
 const stopForm = reactive({
   stopPrice: null,
@@ -979,12 +1020,26 @@ const trendOpen = ref(false)
 const trendLoading = ref(false)
 const trendSymbol = ref('')
 const trendScope = ref([])
+function syncTrendScope(items, complete) {
+  const latest = new Map(items.map((item) => [item.symbol, item]))
+  const existing = new Set(trendScope.value.map((item) => item.symbol))
+  trendScope.value = [
+    ...trendScope.value.map((item) => latest.get(item.symbol) || (
+      complete && !item.closed
+        ? { ...item, closed: true, quantity: 0, suggested_stop_price: null, mandatory_stop_price: null }
+        : item
+    )),
+    ...items.filter((item) => !existing.has(item.symbol)),
+  ]
+}
 async function loadTrendScope() {
+  const market = store.market
   try {
     const holdings = await fetchHoldings({ include_closed: true })
+    if (market !== store.market) return
     trendScope.value = holdings.items || []
   } catch {
-    trendScope.value = []
+    if (market === store.market) trendScope.value = []
   }
 }
 const trendSelectOptions = computed(() => {
@@ -1002,6 +1057,56 @@ const trendEligibleSymbols = computed(() =>
   trendSelectOptions.value.flatMap((group) => group.options.map((option) => option.value)),
 )
 const trendBook = ref(null)
+const trendHolding = computed(() => {
+  const symbol = trendSymbol.value
+  const visible = subTab.value === 'positions'
+    ? data.value.items.find((item) => item.symbol === symbol)
+    : null
+  return visible || trendScope.value.find((item) => item.symbol === symbol) || null
+})
+const trendHasPosition = computed(() =>
+  trendHolding.value && !trendHolding.value.closed && toNumber(trendHolding.value.quantity) > 0,
+)
+const trendStopLevels = computed(() => [
+  { key: 'suggested_stop_price', label: '建议止损' },
+  { key: 'mandatory_stop_price', label: '必须止损' },
+].map((level) => ({
+  ...level,
+  price: trendHasPosition.value ? trendHolding.value[level.key] : null,
+  hit: trendHasPosition.value && holdingStopHit(trendHolding.value, level.key),
+})))
+const trendTargetPrice = computed(() => {
+  if (!trendHasPosition.value || trendHolding.value.last_price == null) return null
+  const price = Number(trendHolding.value.last_price)
+  const stops = trendStopLevels.value
+    .map((level) => level.price == null ? null : Number(level.price))
+    .filter((value) => value != null && Number.isFinite(value) && value > 0)
+  if (!Number.isFinite(price) || !stops.length) return null
+  const stop = Math.max(...stops)
+  return price > stop ? Number((price + (price - stop) * 2).toFixed(2)) : null
+})
+const trendStopNote = computed(() => trendHasPosition.value
+  ? '建议、必须止损与持股列表共用当前策略结果，随列表刷新更新，不随图表日期变化。建议线未启用或日线不足时显示 —。自设止损独立保留，不自动下单。'
+  : '已清仓，无当前持仓止损或止盈；图中的历史策略买卖信号和实际交易仍分别展示。',
+)
+const trendBrief = computed(() => {
+  const brief = trendBook.value?.brief
+  if (!brief) return null
+  const stopText = trendHasPosition.value
+    ? trendStopLevels.value.map((level) => `${level.label} ${stopPriceText(level.price)}${level.hit ? '（已触及）' : ''}`).join('；') + '。'
+    : '当前已清仓，不生成本轮持仓止损。'
+  const targetText = trendTargetPrice.value == null
+    ? '未启用有效止损或现价已触及止损，不生成新的参考止盈。'
+    : `参考止盈 ${stopPriceText(trendTargetPrice.value)}，按当前价到有效策略防守价的 2 倍风险计算，不是收益预测。`
+  return {
+    ...brief,
+    sections: [
+      ...(brief.sections || []).filter((section) => section.title !== '止损止盈'),
+      { title: '持仓止损 / 参考止盈', trend: stopText, advice: trendHasPosition.value ? targetText : trendStopNote.value },
+    ],
+    level_note: '必须止损：本轮持仓成本 − 2 倍建仓日 ATR；建议止损：浮盈激活后，本轮最高收盘 − 2.2 倍最新 ATR。以上是当前持仓执行参考，历史指标信号不替代持仓策略。',
+  }
+})
 const trendChartRef = ref(null)
 let trendChart
 let trendLoadToken = 0
@@ -1014,49 +1119,55 @@ const TREND_PAGE = 40
 const trendBaseColumns = [
   { title: '日期', dataIndex: 'date', key: 'date', width: 108, fixed: 'left' },
   { title: '信号', key: 'signals', width: 132, align: 'center' },
+  { title: '距均线', key: 'vs_ma20', align: 'right', width: 92 },
+  { title: '动量', key: 'mom', align: 'right', width: 80 },
+  { title: 'RSI', key: 'rsi', align: 'right', width: 72 },
+  { title: '止损K线', key: 'stop_candle', align: 'right', width: 96 },
+  { title: 'AVWAP', key: 'anchor_vwap', align: 'right', width: 100 },
+  { title: '距锚', key: 'vs_anchor', align: 'right', width: 84 },
+  { title: '排列', key: 'ma_order', align: 'right', width: 72 },
+  { title: '带宽', key: 'bandwidth', align: 'right', width: 84 },
+  { title: '波动', key: 'vol', align: 'right', width: 84 },
+  { title: 'Amihud', key: 'illiq', align: 'right', width: 96 },
+  { title: '仓位上限', key: 'vol_cap', align: 'right', width: 100 },
+  { title: 'MA5', key: 'ma5', align: 'right', width: 88 },
+  { title: 'MA10', key: 'ma10', align: 'right', width: 88 },
+  { title: 'MA20', key: 'ma20', align: 'right', width: 96 },
+  { title: '成交量', key: 'volume', align: 'right', width: 100 },
+  { title: '成交额', key: 'turnover', align: 'right', width: 100 },
   { title: '收盘', dataIndex: 'close', key: 'close', align: 'right', width: 88 },
-  { title: '日涨跌', key: 'day_change', align: 'right', width: 96 },
-  { title: '日涨跌 %', key: 'day_change_percent', align: 'right', width: 84 },
   { title: '开盘', key: 'open', align: 'right', width: 80 },
   { title: '最高', key: 'high', align: 'right', width: 80 },
   { title: '最低', key: 'low', align: 'right', width: 80 },
   { title: '昨收', key: 'prev_close', align: 'right', width: 80 },
-  { title: '成交量', key: 'volume', align: 'right', width: 100 },
-  { title: '成交额', key: 'turnover', align: 'right', width: 100 },
-  { title: 'Amihud', key: 'illiq', align: 'right', width: 96 },
+  { title: '实际交易', key: 'trades', width: 180 },
+  { title: '持仓成本', key: 'position_avg_cost', align: 'right', width: 100 },
+  { title: '持仓股数', key: 'position_qty', align: 'right', width: 100 },
+  { title: '日涨跌', key: 'day_change', align: 'right', width: 96 },
+  { title: '日涨跌 %', key: 'day_change_percent', align: 'right', width: 84 },
   { title: '锚定日', key: 'anchor_date', align: 'right', width: 108 },
-  { title: 'AVWAP', key: 'anchor_vwap', align: 'right', width: 100 },
-  { title: '距锚', key: 'vs_anchor', align: 'right', width: 84 },
-  { title: 'MA5', key: 'ma5', align: 'right', width: 88 },
-  { title: 'MA10', key: 'ma10', align: 'right', width: 88 },
-  { title: 'MA20', key: 'ma20', align: 'right', width: 96 },
-  { title: '排列', key: 'ma_order', align: 'right', width: 72 },
-  { title: '带宽', key: 'bandwidth', align: 'right', width: 84 },
-  { title: '波动', key: 'vol', align: 'right', width: 84 },
-  { title: '动量', key: 'mom', align: 'right', width: 80 },
-  { title: '仓位上限', key: 'vol_cap', align: 'right', width: 100 },
   { title: '平价', key: 'rp_weight', align: 'right', width: 80 },
   { title: 'PE', key: 'pe', align: 'right', width: 72 },
   { title: 'ERP', key: 'erp', align: 'right', width: 80 },
-  { title: '距均线', key: 'vs_ma20', align: 'right', width: 92 },
-  { title: 'RSI', key: 'rsi', align: 'right', width: 72 },
-  { title: '止损K线', key: 'stop_candle', align: 'right', width: 96 },
 ]
-const trendColumns = computed(() => store.market === 'cn'
-  ? [
-      ...trendBaseColumns.slice(0, 4),
+const trendColumns = computed(() => {
+  const columns = [...trendBaseColumns]
+  if (store.market === 'cn') {
+    columns.splice(columns.findIndex((column) => column.key === 'day_change_percent'), 0,
       { title: '主力', key: 'main_flow', align: 'right', width: 96 },
       { title: '买盘', key: 'buy_volume', align: 'right', width: 100 },
       { title: '卖盘', key: 'sell_volume', align: 'right', width: 100 },
-      ...trendBaseColumns.slice(4),
-    ]
-  : trendBaseColumns,
-)
+    )
+  }
+  return columns
+})
 const trendTableScroll = computed(() => ({
   x: trendColumns.value.reduce((width, column) => width + column.width, 0),
   y: 280,
 }))
 const trendUnavailableHints = {
+  position_avg_cost: '按当日交易流水重放的本轮保本均价，与持股页成本口径一致。包含本轮已实现盈亏和分红，不含手续费；清仓后留空，再买入重新计算。',
+  position_qty: '该交易日结束后的账本持仓股数，不使用当前仓位填充历史。',
   main_flow: '日线库未保存历史主力净流入，不用当前资金流替代。',
   buy_volume: '日线库未保存历史买盘，不用当前买盘替代。',
   sell_volume: '日线库未保存历史卖盘，不用当前卖盘替代。',
@@ -1289,293 +1400,143 @@ function disposeArmsChart() {
   armsChart = null
 }
 
-function armsPosition(upRatio) {
-  if (upRatio == null || !Number.isFinite(upRatio)) return null
-  if (upRatio >= 80) return { badge: '极度亢奋 (超买预警)', tone: 'hot' }
-  if (upRatio >= 50) return { badge: '健康多头趋势', tone: 'up' }
-  if (upRatio >= 20) return { badge: '弱势结构分化', tone: 'down' }
-  return { badge: '冰点超卖区 (左侧机会)', tone: 'ice' }
+function armsNumber(value) {
+  if (value == null || typeof value === 'boolean' || String(value).trim() === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function armsPosition(ma20) {
+  const width = armsNumber(ma20)
+  if (width == null || width < 0 || width > 100) return null
+  if (width >= 80) return { badge: 'MA20 上方占比很高', tone: 'hot' }
+  if (width >= 50) return { badge: '过半站上 MA20', tone: 'up' }
+  if (width >= 25) return { badge: 'MA20 宽度不足一半', tone: 'down' }
+  return { badge: 'MA20 宽度偏弱', tone: 'ice' }
 }
 
 function armsTrinBadge(arms) {
-  if (arms == null || !Number.isFinite(arms)) return { text: '没有读数', tone: 'flat' }
-  if (arms < 0.45) return { text: '买盘过热 (短期超买)', tone: 'hot' }
-  if (arms < 0.9) return { text: '多头资金强劲流入', tone: 'up' }
-  if (arms <= 1.1) return { text: '多空资金均衡', tone: 'flat' }
-  if (arms < 2) return { text: '空头抛压主导', tone: 'down' }
-  return { text: '恐慌宣泄 (极度超卖底)', tone: 'ice' }
+  const trin = armsNumber(arms)
+  if (trin == null || trin <= 0) return { text: '没有有效读数', tone: 'flat' }
+  if (trin < 0.45) return { text: '上涨侧平均成交显著偏高', tone: 'hot' }
+  if (trin < 0.9) return { text: '上涨侧平均成交偏高', tone: 'up' }
+  if (trin <= 1.1) return { text: '两侧平均成交接近', tone: 'flat' }
+  if (trin < 2) return { text: '下跌侧平均成交偏高', tone: 'down' }
+  return { text: '下跌侧平均成交显著偏高', tone: 'ice' }
 }
 
-function armsPanelVerdict(adRatio, arms, ma20) {
-  const ad = adRatio ?? 0
-  const trin = arms ?? 0
-  const width = ma20 == null || !Number.isFinite(Number(ma20)) ? null : Number(ma20)
-  const widthText = width == null ? '还没有算出' : `${width.toFixed(1)}%`
-  if (width != null && ad >= 1.5 && trin > 0 && trin < 0.85 && width >= 50) {
+function armsPanelVerdict(adRatio, arms, ma20, basis = '成交量') {
+  const ad = armsNumber(adRatio)
+  const trin = armsNumber(arms)
+  const width = armsNumber(ma20)
+  const missing = []
+  if (ad == null || ad < 0) missing.push('涨跌家数比')
+  if (trin == null || trin <= 0) missing.push('有效 TRIN')
+  if (width == null || width < 0 || width > 100) missing.push('高于 MA20 占比')
+  if (missing.length) {
     return {
-      icon: '🚀',
-      tone: 'up',
-      title: '真突破共振（高胜率顺势做多信号）',
-      desc: `涨跌比达 ${ad.toFixed(2)} 且单日 TRIN 低至 ${trin.toFixed(2)}，高于 MA20 成分股占 ${widthText}。广度与真金白银买盘高度同步，并非少数权重虚拉，适合顺势持仓。`,
+      icon: '⏳',
+      tone: 'flat',
+      title: '同日数据不足，暂不作联合判断',
+      desc: `缺少${missing.join('、')}。不会用前一天或上午的数据补成当前读数，也不把缺失数据当成多空均衡。`,
     }
   }
-  if (ad >= 1.1 && trin > 1.15) {
-    return {
-      icon: '⚠️',
-      tone: 'hot',
-      title: '量价背离 / 虚胖式反弹（警惕暗中出货）',
-      desc: `虽然表面上涨家数多于下跌家数（A/D=${ad.toFixed(2)}），但单日 TRIN 高达 ${trin.toFixed(2)} (>1.0)，且 MA20 宽度 ${widthText}，说明上涨股普遍缩量，而大资金正集中在下跌股中放量派发。`,
+  const breadthSide = ad >= 1.1 ? 'up' : ad <= 1 / 1.1 ? 'down' : 'flat'
+  const activitySide = trin < 0.9 ? 'up' : trin > 1.1 ? 'down' : 'flat'
+  let title
+  let tone
+  let icon
+  if (breadthSide === 'up') {
+    if (activitySide === 'up') {
+      title = width >= 50 ? '上涨扩散与平均成交同步偏强' : '日内修复，MA20 宽度仍偏弱'
+      tone = width >= 50 ? 'up' : 'hot'
+      icon = width >= 50 ? '↗️' : '⚠️'
+    } else if (activitySide === 'down') {
+      title = '上涨家数占优，平均成交结构分化'
+      tone = 'hot'
+      icon = '⚠️'
+    } else {
+      title = width >= 50 ? '上涨家数占优，两侧平均成交接近' : '上涨家数占优，MA20 宽度仍偏弱'
+      tone = width >= 50 ? 'up' : 'hot'
+      icon = width >= 50 ? '↗️' : '⚠️'
     }
+  } else if (breadthSide === 'down') {
+    title = activitySide === 'down'
+      ? '下跌家数与平均成交同步偏弱'
+      : activitySide === 'up'
+        ? '下跌家数占优，上涨侧平均成交偏高'
+        : '下跌家数占优，两侧平均成交接近'
+    tone = 'down'
+    icon = '🛡️'
+  } else {
+    title = activitySide === 'up'
+      ? '涨跌家数接近，上涨侧平均成交偏高'
+      : activitySide === 'down'
+        ? '涨跌家数接近，下跌侧平均成交偏高'
+        : width >= 50 ? '日内家数与平均成交接近均衡' : '日内家数接近均衡，MA20 宽度仍偏弱'
+    tone = activitySide === 'down' || width < 50 ? 'hot' : activitySide === 'up' ? 'up' : 'flat'
+    icon = tone === 'hot' ? '⚠️' : '⚖️'
   }
-  if (width != null && trin >= 2 && width <= 25) {
-    return {
-      icon: '💎',
-      tone: 'ice',
-      title: '恐慌抛售极值（左侧反转 / 黄金坑信号）',
-      desc: `高于 MA20 的比例跌至 ${widthText}，同时单日 TRIN 飙升至 ${trin.toFixed(2)} 极值，代表空头恐慌盘无差别涌出。此类极值后往往伴随超跌反弹。`,
-    }
-  }
-  if (ad < 0.8 && trin > 1.1) {
-    return {
-      icon: '🛡️',
-      tone: 'down',
-      title: '空头占优 / 资金持续流出（防守阶段）',
-      desc: `下跌家数明显多于上涨家数，且单日 TRIN (${trin.toFixed(2)}) 位于 1.0 上方但尚未达到 2.0 极值出清区，说明属于阴跌或空头趋势宣泄中途，建议控制仓位等待极值或宽度企稳。`,
-    }
-  }
+  const widthNote = width >= 50
+    ? '样本中过半站在各自 MA20 上方，但这不证明指数已突破。'
+    : '样本中多数仍在各自 MA20 下方；日内上涨不能直接视为中期趋势反转。'
+  const extremeNote = trin >= 2 || trin < 0.45 ? 'TRIN 极值只表示平均成交集中，不能据此确认超买、见底或下一日反转。' : ''
   return {
-    icon: '⚖️',
-    tone: 'flat',
-    title: '多空均衡拉锯（结构性分化震荡）',
-    desc: `当前涨跌比 (${ad.toFixed(2)}) 与单日 TRIN (${trin.toFixed(2)}) 均处于中性平衡区间，市场缺乏单边增量资金驱动，以板块轮动与存量博弈为主。`,
+    icon,
+    tone,
+    title,
+    desc: `A/D ${ad.toFixed(2)}，TRIN ${trin.toFixed(2)}：上涨股平均${basis}是下跌股的 ${(1 / trin).toFixed(2)} 倍，总${basis}比是 ${(ad / trin).toFixed(2)} 倍。高于 MA20 占比 ${width.toFixed(1)}%。${widthNote}${extremeNote}`,
   }
 }
 
-function armsPathNote(diverged, thrust) {
-  const bits = []
-  if (diverged?.kind === 'top') bits.push('这段里指数在高位，上涨占比却从高点收窄了')
-  if (diverged?.kind === 'bottom') bits.push('指数在这段低点，累计涨跌家数没有再创新低')
-  if (diverged?.kind === 'sync') bits.push('指数和腾落线一起停在这段高位')
-  if (thrust?.from) {
-    bits.push(
-      `${String(thrust.from.date).slice(5)} 到 ${String(thrust.to.date).slice(5)} 上涨占比从 ${thrust.from.up_ratio.toFixed(1)}% 拉到 ${thrust.to.up_ratio.toFixed(1)}%`,
-    )
-  }
-  return bits.length ? bits.join('。') + '。' : ''
-}
-
-function armsThrust(points) {
-  const n = points.length
-  for (let end = n - 1; end >= Math.max(0, n - 2); end -= 1) {
-    const high = points[end].up_ratio
-    if (high == null || high <= 70) continue
-    for (let start = Math.max(0, end - 10); start < end; start += 1) {
-      const low = points[start].up_ratio
-      if (low != null && low < 30) return { from: points[start], to: points[end] }
-    }
-  }
-  if (n >= 20) {
-    const recent = points.slice(-10)
-    const ratios = recent
-      .map((point) => (point.decliners > 0 ? point.advancers / point.decliners : null))
-      .filter((value) => value != null)
-    const priorMin = Math.min(
-      ...points
-        .slice(-20, -10)
-        .map((point) => point.up_ratio)
-        .filter((value) => value != null && Number.isFinite(value)),
-    )
-    if (ratios.length >= 8 && Number.isFinite(priorMin) && priorMin < 30) {
-      const avg = ratios.reduce((sum, value) => sum + value, 0) / ratios.length
-      if (avg >= 1.9) return { ma: avg }
-    }
-  }
-  return null
-}
-
-function armsDivergence(points, closes) {
-  const rows = points
-    .map((point, index) => ({ ...point, close: closes[index] }))
-    .filter((row) => row.close != null && row.up_ratio != null)
-  if (rows.length < 8) return { kind: null }
-  const last = rows[rows.length - 1]
-  const maxClose = Math.max(...rows.map((row) => row.close))
-  const minClose = Math.min(...rows.map((row) => row.close))
-  let net = 0
-  const line = rows.map((row) => {
-    net += row.advancers - row.decliners
-    return net
-  })
-  const lastNet = line[line.length - 1]
-  const maxNet = Math.max(...line)
-  const minNet = Math.min(...line)
-  const peak = Math.max(...rows.map((row) => row.up_ratio))
-  const peakAt = rows.findIndex((row) => row.up_ratio === peak)
-  const atHigh = last.close >= maxClose * 0.997
-  const atLow = last.close <= minClose * 1.003
-  const faded = peakAt <= rows.length - 4 && last.up_ratio <= peak - 15
-  if (atHigh && faded) return { kind: 'top', peak, now: last.up_ratio }
-  if (atLow && lastNet > minNet && line.indexOf(minNet) <= rows.length - 3) return { kind: 'bottom' }
-  if (atHigh && lastNet >= maxNet && last.up_ratio >= peak - 3) return { kind: 'sync' }
-  return { kind: null }
-}
-
-function armsVerdict(input) {
-  const { adRatio, arms, upRatio, indexUp, diverged, thrust, position } = input
-  const adText = adRatio == null ? '—' : adRatio.toFixed(2)
-  const armsText = arms == null ? '—' : Number(arms).toFixed(2)
-  const upText = upRatio == null ? '—' : Number(upRatio).toFixed(1)
-  const indexText = indexUp == null ? '指数涨跌这次没对上' : indexUp ? '指数在涨' : '指数在跌'
-  const extra = armsPathNote(diverged, thrust)
-  const prev = input.previous
-  if (
-    prev?.up_ratio != null &&
-    prev.up_ratio < 15 &&
-    prev.arms != null &&
-    prev.arms > 2.5 &&
-    upRatio != null &&
-    upRatio > prev.up_ratio
-  ) {
-    return {
-      icon: '💎',
-      tone: 'ice',
-      title: '真见底：冰点之后宽度回升',
-      desc: `${String(prev.date).slice(5)} 上涨占比 ${prev.up_ratio.toFixed(1)}%，阿姆士 ${Number(prev.arms).toFixed(2)}。今天回到 ${upText}%。这是当日上涨占比，不是站上 20 日均线的比例。${extra}`,
-    }
-  }
-  if (upRatio != null && upRatio < 15 && arms != null && arms > 2.5) {
-    return {
-      icon: '💎',
-      tone: 'ice',
-      title: '真见底：恐慌盘带量涌出',
-      desc: `当日上涨占比 ${upText}%，低于 15%，阿姆士 ${armsText}，高于 2.5。等下一个交易日宽度回升，这个左侧信号才算走出来。${extra}`,
-    }
-  }
-  if (indexUp && adRatio > 2 && arms != null && arms < 0.8) {
-    return {
-      icon: '🚀',
-      tone: 'up',
-      title: '真突破：家数和成交一起偏向多头',
-      desc: `${indexText}，涨跌家数比 ${adText}，大于 2，阿姆士 ${armsText}，小于 0.8。上涨的股票多，成交也堆在上涨的一边。${extra}`,
-    }
-  }
-  if (indexUp && adRatio > 1.5 && arms != null && arms > 1.2) {
-    return {
-      icon: '⚠️',
-      tone: 'hot',
-      title: '假反弹：家数在涨，成交在下跌股里',
-      desc: `${indexText}，涨跌家数比 ${adText}，大于 1.5，但阿姆士 ${armsText}，大于 1.2。看起来涨得多，下跌股票的平均成交更重。${extra}`,
-    }
-  }
-  if (diverged?.kind === 'top') {
-    return {
-      icon: '⚠️',
-      tone: 'hot',
-      title: '虚胖：指数在高位，内部在变窄',
-      desc: `指数停在这段高位，上涨占比从 ${diverged.peak.toFixed(1)}% 收到 ${upText}%。权重还撑着，多数股票已经不跟。`,
-    }
-  }
-  if (diverged?.kind === 'bottom') {
-    return {
-      icon: '🛡️',
-      tone: 'ice',
-      title: '底背离：指数在低位，内部不再创新低',
-      desc: '指数还在这段低点，累计涨跌家数已经不再跟着创新低。多数股票先止住了。',
-    }
-  }
-  if (thrust?.from) {
-    return {
-      icon: '🚀',
-      tone: 'up',
-      title: '宽度冲力：十日内从冰点拉到普涨',
-      desc: `${String(thrust.from.date).slice(5)} 上涨占比 ${thrust.from.up_ratio.toFixed(1)}%，${String(thrust.to.date).slice(5)} 升到 ${thrust.to.up_ratio.toFixed(1)}%。`,
-    }
-  }
-  if (thrust?.ma) {
-    return {
-      icon: '🚀',
-      tone: 'up',
-      title: '宽度冲力：十日涨跌比抬过 1.9',
-      desc: `近十个交易日涨跌家数比均值 ${thrust.ma.toFixed(2)}，再往前上涨占比曾经低于 30%。`,
-    }
-  }
-  if (diverged?.kind === 'sync') {
-    return {
-      icon: '🚀',
-      tone: 'up',
-      title: '同步：指数和内部一起在高位',
-      desc: `指数创这段新高时，上涨占比 ${upText}%，腾落线也在高位。上涨不是只靠少数权重。`,
-    }
-  }
-  if (adRatio != null && adRatio < 0.8 && arms != null && arms > 1.1 && arms < 2) {
-    return {
-      icon: '🛡️',
-      tone: 'down',
-      title: '空头占优，还没到宣泄极值',
-      desc: `涨跌家数比 ${adText}，阿姆士 ${armsText}。跌的更多，但还不是恐慌出清。`,
-    }
-  }
-  return {
-    icon: '⚖️',
-    tone: 'flat',
-    title: position ? `位置在${position.badge}，交叉还不极端` : '多空拉锯',
-    desc: `${indexText}。涨跌家数比 ${adText}，阿姆士 ${armsText}，当日上涨占比 ${upText}%。没有同时落到真突破、假反弹或真见底。`,
-  }
-}
-
-/** 涨跌均额比 = 上涨股平均成交 ÷ 下跌股平均成交（约等于 1/TRIN）。 */
+/** 涨跌均额/均量比 = 上涨股平均成交 ÷ 下跌股平均成交（约等于 1/TRIN）。 */
 function avgAmountRatioHint(ratio) {
   if (ratio == null || !Number.isFinite(Number(ratio))) return null
   const value = Number(ratio)
-  if (value >= 2) return { tone: 'up', text: '涨侧极热' }
-  if (value >= 1.3) return { tone: 'up', text: '涨侧占优' }
-  if (value >= 0.85) return { tone: 'flat', text: '均额均衡' }
-  if (value >= 0.5) return { tone: 'down', text: '跌侧占优' }
-  return { tone: 'down', text: '跌侧极热' }
+  if (value >= 2) return { tone: 'up', text: '涨侧平均成交显著偏高' }
+  if (value >= 1.3) return { tone: 'up', text: '涨侧平均成交偏高' }
+  if (value >= 0.85) return { tone: 'flat', text: '两侧平均成交接近' }
+  if (value >= 0.5) return { tone: 'down', text: '跌侧平均成交偏高' }
+  return { tone: 'down', text: '跌侧平均成交显著偏高' }
 }
 
 function buildArmsBoard(history, book, market, focusDate = null) {
-  const stored = history?.points || []
   const live = book?.breadth || null
+  const stored = history?.book && live?.key && history.book !== live.key ? [] : history?.points || []
   const index =
     (live?.pair && (book?.indexes || []).find((item) => item.name === live.pair)) ||
     (book?.arms_index?.history?.length ? book.arms_index : null) ||
     (book?.indexes || []).find((item) => item.name === ARMS_INDEX[market]) ||
     book?.indexes?.[0] ||
     null
-  const path = stored.map((point) => ({ ...point }))
-  if (live && book?.as_of && live.arms != null) {
+  const path = stored.map((point) => ({ ...point, date: String(point.date).slice(0, 10), phase: point.phase || 'pm' }))
+    .sort((left, right) => left.date.localeCompare(right.date))
+  const liveDay = live?.session_date ? String(live.session_date).slice(0, 10) : null
+  const lastStored = path[path.length - 1]
+  const phaseRank = { am: 0, live: 1, pm: 2 }
+  const sameDayNotOlder = lastStored?.date === liveDay && (phaseRank[live?.phase] ?? -1) >= (phaseRank[lastStored.phase] ?? -1)
+  if (live && liveDay && (!lastStored || lastStored.date < liveDay || sameDayNotOlder)) {
     const reading = {
-      date: book.as_of,
+      date: liveDay,
+      phase: live.phase || '',
       advancers: live.advancers,
       decliners: live.decliners,
       unchanged: live.unchanged,
       up_ratio: live.up_ratio,
       breadth: live.count ? ((live.advancers - live.decliners) / live.count) * 100 : null,
-      arms: live.arms,
+      arms: live.arms ?? null,
+      above_ma20: live.above_ma20 ?? null,
     }
-    if (live.above_ma20 != null) reading.above_ma20 = live.above_ma20
-    if (!path.length || path[path.length - 1].date < book.as_of) path.push(reading)
-    else if (path[path.length - 1].date === book.as_of) Object.assign(path[path.length - 1], reading)
+    if (!lastStored || lastStored.date < liveDay) path.push(reading)
+    else path[path.length - 1] = reading
   }
-  const latest =
-    [...path].reverse().find((point) => point.arms != null || point.above_ma20 != null) ||
-    path[path.length - 1]
+  const latest = path[path.length - 1]
   const focusKey = focusDate ? String(focusDate).slice(0, 10) : null
   const focused = focusKey
     ? path.find((point) => String(point.date).slice(0, 10) === focusKey)
     : null
   const source = focused || latest
   const viewingPast = Boolean(focused && latest && String(focused.date).slice(0, 10) !== String(latest.date).slice(0, 10))
-  let headlineArms = source?.arms ?? null
-  let headlineMa20 = source?.above_ma20 ?? null
-  if (!viewingPast && source) {
-    const earlier = [...path].reverse().find((point) => point.date < source.date)
-    if (earlier) {
-      if (headlineArms == null) headlineArms = earlier.arms
-      if (headlineMa20 == null) headlineMa20 = earlier.above_ma20
-    }
-  }
   if (!source) {
     return { ready: false, plotted: [], indexName: index?.name || '', note: history?.note || '' }
   }
@@ -1584,24 +1545,22 @@ function buildArmsBoard(history, book, market, focusDate = null) {
   const unchanged = Number(source.unchanged) || 0
   const total = advancers + decliners + unchanged
   const upRatio = source.up_ratio == null ? (total ? (advancers / total) * 100 : null) : Number(source.up_ratio)
-  const arms = headlineArms == null ? null : Number(headlineArms)
+  const armsValue = armsNumber(source.arms)
+  const arms = armsValue != null && armsValue > 0 ? armsValue : null
   const adRatio = decliners > 0 ? advancers / decliners : null
   const volRatio = adRatio != null && arms > 0 ? adRatio / arms : null
   const intensity = arms > 0 ? 1 / arms : null
   const closesByDate = new Map((index?.history || []).map((point) => [point.date, point.close]))
   const plotted = path.map((point) => ({ ...point, indexClose: closesByDate.get(point.date) ?? null }))
   const focusIndex = plotted.findIndex((point) => String(point.date).slice(0, 10) === String(source.date).slice(0, 10))
-  let indexUp = index?.day_change == null ? null : Number(index.day_change) > 0
-  if (viewingPast && focusIndex >= 0) {
-    const prev = focusIndex > 0 ? plotted[focusIndex - 1] : null
-    const close = plotted[focusIndex]?.indexClose
-    indexUp =
-      close != null && prev?.indexClose != null ? Number(close) > Number(prev.indexClose) : null
-  }
-  const ma20 = headlineMa20 == null ? null : Number(headlineMa20)
+  const prev = focusIndex > 0 ? plotted[focusIndex - 1] : null
+  const close = plotted[focusIndex]?.indexClose
+  const indexUp = close != null && prev?.indexClose != null ? Number(close) > Number(prev.indexClose) : null
+  const widthValue = armsNumber(source.above_ma20)
+  const ma20 = widthValue != null && widthValue >= 0 && widthValue <= 100 ? widthValue : null
   const position = armsPosition(ma20)
-  // Badge, gauge, and panel verdict all use the same-session TRIN print.
-  const verdict = armsPanelVerdict(adRatio, arms, ma20)
+  const basis = history?.basis || (market === 'us' ? '成交量' : '成交额')
+  const verdict = armsPanelVerdict(adRatio, arms, ma20, basis)
   const net = advancers - decliners
   const dayKey = String(source.date).slice(0, 10)
   const preferredIndex =
@@ -1610,8 +1569,8 @@ function buildArmsBoard(history, book, market, focusDate = null) {
     ready: true,
     key: live?.key || history?.book || '',
     universe: live?.universe || history?.universe || '',
-    count: viewingPast ? total : live?.count || total,
-    basis: history?.basis || (market === 'us' ? '成交量' : '成交额'),
+    count: total,
+    basis,
     note: history?.note || '',
     indexName: preferredIndex || index?.name || '',
     indexUp,
@@ -1624,8 +1583,8 @@ function buildArmsBoard(history, book, market, focusDate = null) {
     pctDec: total ? (decliners / total) * 100 : 0,
     net,
     upRatio,
-    aboveMa20: headlineMa20 == null ? null : Number(headlineMa20),
-    ma20: headlineMa20 == null ? null : Number(headlineMa20),
+    aboveMa20: ma20,
+    ma20,
     adRatio,
     volRatio,
     arms,
@@ -1637,6 +1596,9 @@ function buildArmsBoard(history, book, market, focusDate = null) {
     verdict,
     plotted,
     trinLeft: armsPointer(arms),
+    sessionDate: dayKey,
+    phase: source.phase || '',
+    sessionLabel: `${dayKey} · ${{ am: '上午收盘', pm: '收盘', live: '盘中' }[source.phase] || '已归档日线'}`,
     focusDate: viewingPast ? dayKey : null,
     focusLabel: viewingPast ? dayKey.slice(5) : null,
     focusIndex: viewingPast ? focusIndex : -1,
@@ -1747,28 +1709,28 @@ const armsChartMeta = computed(() => {
   if (isUsAll) {
     return {
       mode: 'us_full',
-      title: '历史 20 日时序背离与共振分析（主图：道琼斯/标普500/纳指100 + 全市场 %AboveMA20 | 副图：全市场 TRIN + MA5）',
+      title: '近 20 日对照（主图：道琼斯/标普500/纳指100 + 全市场 %AboveMA20 | 副图：全市场 TRIN + MA5）',
       hint: '主图三指数各以窗口内首个有效值为100，便于比较走势；纳斯达克用纳指100。副图为全市场单日 TRIN 柱与 MA5。',
     }
   }
   if (fullView) {
     return {
       mode: 'full',
-      title: '历史 20 日时序背离与共振分析（主图：上证/沪深300 + 全市场 %AboveMA20 | 副图：全市场 TRIN + MA5）',
+      title: '近 20 日对照（主图：上证/沪深300 + 全市场 %AboveMA20 | 副图：全市场 TRIN + MA5）',
       hint: '主图仅全市场高于MA20；上证与沪深300各以窗口内首个有效值为100，便于比较走势。副图为全市场单日 TRIN 柱与 MA5。',
     }
   }
   if (hs300View) {
     return {
       mode: 'hs300',
-      title: '历史 20 日时序背离与共振分析（主图：上证/沪深300 + 沪深300 %AboveMA20 | 副图：沪深300 TRIN + MA5）',
+      title: '近 20 日对照（主图：上证/沪深300 + 沪深300 %AboveMA20 | 副图：沪深300 TRIN + MA5）',
       hint: '主图上证与沪深300各以窗口内首个有效值为100，便于比较走势；宽度与 TRIN 均为沪深300，副图含 MA5。',
     }
   }
   return {
     mode: 'single',
-    title: `历史 20 日时序背离与共振分析（主图：${indexName} vs % Above MA20 | 副图：单日 TRIN + MA5）`,
-    hint: '紫色柱代表单日 TRIN ≥ 2.0；灰虚线为 TRIN MA5。鼠标移到某一天，上方读数和结论会跟着变。',
+    title: `近 20 日对照（主图：${indexName} vs % Above MA20 | 副图：单日 TRIN + MA5）`,
+    hint: '紫色柱代表单日 TRIN ≥ 2.0，只表示跌侧平均成交偏高，不代表已见底；灰虚线为 TRIN MA5。鼠标移到某一天，上方读数和联合解读会跟着变。',
   }
 })
 
@@ -2059,7 +2021,7 @@ function renderArmsChart(retry = 0) {
             symbol: 'none',
             silent: true,
             data: [
-              { yAxis: 80, lineStyle: { color: '#f59e0b', type: 'dashed', width: 1 }, label: { formatter: '80% 超买区', color: '#f59e0b', fontSize: 10, position: 'insideEndTop' } },
+              { yAxis: 80, lineStyle: { color: '#f59e0b', type: 'dashed', width: 1 }, label: { formatter: '80% 宽度偏高', color: '#f59e0b', fontSize: 10, position: 'insideEndTop' } },
               { yAxis: 20, lineStyle: { color: '#c084fc', type: 'dashed', width: 1 }, label: { formatter: '20% 冰点底', color: '#c084fc', fontSize: 10, position: 'insideEndBottom' } },
               ...(focusIndex >= 0
                 ? [{ xAxis: labels[focusIndex], lineStyle: { color: tone.axis, type: 'dashed', width: 1.2 }, label: { show: false } }]
@@ -2089,7 +2051,7 @@ function renderArmsChart(retry = 0) {
             silent: true,
             data: [
               { yAxis: 1, lineStyle: { color: '#94a3b8', width: 1 }, label: { formatter: '1.0 多空均衡', color: tone.axis, fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
-              { yAxis: 2, lineStyle: { color: '#a855f7', type: 'dashed', width: 1 }, label: { formatter: '2.0 恐慌超卖线', color: '#7c3aed', fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
+              { yAxis: 2, lineStyle: { color: '#a855f7', type: 'dashed', width: 1 }, label: { formatter: '2.0 跌侧平均偏高', color: '#7c3aed', fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
               ...(focusIndex >= 0
                 ? [{ xAxis: labels[focusIndex], lineStyle: { color: tone.axis, type: 'dashed', width: 1.2 }, label: { show: false } }]
                 : []),
@@ -2553,6 +2515,52 @@ const TREND_RULE_ORDER = [
 const TREND_BUY = '#2962ff'
 const TREND_SELL = '#f23645'
 
+function trendTradeText(trade) {
+  if (trade.side === 'Dividend') {
+    const amount = Number(trade.qty) === 0 ? Number(trade.fill_price) : Number(trade.qty) * Number(trade.fill_price)
+    return `分红 ${adviceNum(amount, 4)}`
+  }
+  return `${trade.side === 'Buy' ? '实际买入' : '实际卖出'} ${adviceNum(trade.fill_price, 4)} × ${formatQty(trade.qty)}`
+}
+
+function trendTradeDetail(trade) {
+  return [
+    `账本时间 ${dayjs(trade.closing_time).format('YYYY-MM-DD HH:mm:ss')}`,
+    `手续费 ${adviceNum(trade.commission, 4)}`,
+    trade.notes || '',
+  ].filter(Boolean).join('\n')
+}
+
+function trendEscape(value) {
+  const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+  return String(value ?? '').replace(/[&<>"']/g, (character) => entities[character])
+}
+
+function trendTradeMarks(points) {
+  return points.flatMap((point, index) => ['Buy', 'Sell'].flatMap((side) => {
+    const trades = (point.trades || []).filter((trade) => trade.side === side
+      && Number(trade.qty) > 0 && trade.fill_price != null && Number.isFinite(Number(trade.fill_price)))
+    if (!trades.length) return []
+    const quantity = trades.reduce((total, trade) => total + Number(trade.qty), 0)
+    const amount = trades.reduce((total, trade) => total + Number(trade.qty) * Number(trade.fill_price), 0)
+    return [{ index, side, count: trades.length, price: amount / quantity }]
+  }))
+}
+
+function trendPriceWindow(points, start, end) {
+  const values = points.map((point) => [
+    point.high,
+    point.low,
+    ...(point.trades || []).filter((trade) => ['Buy', 'Sell'].includes(trade.side)).map((trade) => trade.fill_price),
+  ].filter((value) => value != null && Number.isFinite(Number(value))).map(Number))
+  return priceWindow(
+    values.map((prices) => prices.length ? Math.max(...prices) : NaN),
+    values.map((prices) => prices.length ? Math.min(...prices) : NaN),
+    start,
+    end,
+  )
+}
+
 function trendAdviceMarks(points) {
   // The server walks one position per symbol from a fixed first day with the backtest
   // engine's entry and exit checks, so the marks do not move when older bars load.
@@ -2563,7 +2571,7 @@ function trendAdviceMarks(points) {
       marks.push({
         index,
         side: item.side,
-        title: item.side === 'B' ? 'B 建议买入' : byRule ? 'S 卖出规则' : 'S 持仓离场',
+        title: item.side === 'B' ? 'B 策略买入信号' : byRule ? 'S 策略卖出信号' : 'S 策略离场信号',
         reason: byRule ? item.rule : item.side === 'S' && item.rule ? `${item.rule}：${item.reason}` : item.reason,
       })
     }
@@ -2593,6 +2601,15 @@ function trendTooltip(point, prevClose, dayMarks) {
   html += change == null ? '' : ` <span style="color:${changeColor}">${formatPct(change)}</span>`
   html += ` · 量 ${formatCount(point.volume)}</div>`
   html += `<div style="margin-top:2px">${ma('MA5', point.ma5, THS_LINE.ma5)}${ma('MA10', point.ma10, THS_LINE.ma10)}${ma('MA20', point.ma20, THS_LINE.ma20)}</div>`
+  html += `<div>账本持仓 ${formatQty(point.position_qty)} 股 · 持仓成本 <b>${adviceNum(point.position_avg_cost, 4)}</b></div>`
+  if (point.trades?.length) {
+    html += `<div style="margin-top:5px;padding-top:5px;border-top:1px solid ${tone.line};font-weight:650">实际账本记录</div>`
+    for (const trade of point.trades) {
+      const color = trade.side === 'Buy' ? TREND_BUY : trade.side === 'Sell' ? TREND_SELL : tone.ink
+      html += `<div style="color:${color}">${trendEscape(trendTradeText(trade))}</div>`
+      html += `<div style="color:${tone.axis};font-size:11px">${trendEscape(trendTradeDetail(trade)).replace(/\n/g, '<br>')}</div>`
+    }
+  }
   for (const mark of dayMarks) {
     const buy = mark.side === 'B'
     const color = buy ? TREND_BUY : TREND_SELL
@@ -2700,8 +2717,9 @@ function syncTrendPriceTags() {
     end,
   )
   if (span.hi == null) return
+  const scale = trendPriceWindow(rows, start, end)
   trendTagging = true
-  trendChart.setOption({ yAxis: [{ min: span.min, max: span.max }] })
+  trendChart.setOption({ yAxis: [{ min: scale.min, max: scale.max }] })
   trendTagging = false
   requestAnimationFrame(() => {
     if (!trendChart) return
@@ -2754,6 +2772,52 @@ function renderTrendChart({ keepRange = false } = {}) {
     }
   })
   const adviceMarks = trendAdviceMarks(points)
+  const tradeMarks = trendTradeMarks(points)
+  const renderTradeMark = (params, api) => {
+    const mark = tradeMarks[params.dataIndex]
+    if (!mark) return null
+    const buy = mark.side === 'Buy'
+    const color = buy ? TREND_BUY : TREND_SELL
+    const center = api.coord([api.value(0), api.value(1)])
+    const width = mark.count > 1 ? 34 : 20
+    const bounds = params.coordSys
+    const labelX = Math.max(bounds.x + width / 2 + 1, Math.min(center[0], bounds.x + bounds.width - width / 2 - 1))
+    const labelY = Math.max(bounds.y + 11, Math.min(center[1] + (buy ? 22 : -22), bounds.y + bounds.height - 11))
+    return {
+      type: 'group',
+      silent: true,
+      children: [
+        {
+          type: 'line',
+          shape: { x1: center[0], y1: center[1], x2: labelX, y2: labelY },
+          style: { stroke: color, lineWidth: 1.2 },
+        },
+        {
+          type: 'circle',
+          shape: { cx: center[0], cy: center[1], r: 2.5 },
+          style: { fill: color, stroke: tone.paper, lineWidth: 1 },
+        },
+        {
+          type: 'rect',
+          shape: { x: labelX - width / 2, y: labelY - 9, width, height: 18, r: 3 },
+          style: { fill: color, stroke: tone.paper, lineWidth: 1 },
+        },
+        {
+          type: 'text',
+          style: {
+            text: `${buy ? '买' : '卖'}${mark.count > 1 ? `×${mark.count}` : ''}`,
+            x: labelX,
+            y: labelY,
+            fill: '#fff',
+            fontSize: 10,
+            fontWeight: 650,
+            align: 'center',
+            verticalAlign: 'middle',
+          },
+        },
+      ],
+    }
+  }
   const renderAdviceMark = (params, api) => {
     const mark = adviceMarks[params.dataIndex]
     if (!mark) return null
@@ -2800,9 +2864,8 @@ function renderTrendChart({ keepRange = false } = {}) {
     ? kept.startValue
     : dates[Math.max(0, dates.length - TREND_PAGE)]
   const zoomStop = kept?.endValue && dates.includes(kept.endValue) ? kept.endValue : zoomEnd
-  const priceSpan = priceWindow(
-    points.map((point) => point.high),
-    points.map((point) => point.low),
+  const priceSpan = trendPriceWindow(
+    points,
     Math.max(0, dates.indexOf(zoomStart)),
     Math.max(0, dates.indexOf(zoomStop)),
   )
@@ -2954,7 +3017,7 @@ function renderTrendChart({ keepRange = false } = {}) {
           },
         },
         {
-          name: '建议买卖',
+          name: '策略买卖信号',
           type: 'custom',
           xAxisIndex: 0,
           yAxisIndex: 0,
@@ -2964,6 +3027,20 @@ function renderTrendChart({ keepRange = false } = {}) {
           silent: true,
           clip: true,
           z: 12,
+          tooltip: { show: false },
+        },
+        {
+          name: '实际账本买卖',
+          type: 'custom',
+          xAxisIndex: 0,
+          yAxisIndex: 0,
+          coordinateSystem: 'cartesian2d',
+          renderItem: renderTradeMark,
+          data: tradeMarks.map((mark) => [mark.index, mark.price]),
+          encode: { x: 0, y: 1 },
+          silent: true,
+          clip: true,
+          z: 15,
           tooltip: { show: false },
         },
         {
@@ -3191,6 +3268,8 @@ function bindTrendSlider(el) {
 
 function trendCell(record, key) {
   const value = record[key]
+  if (key === 'position_qty') return value == null ? '—' : formatQty(value)
+  if (key === 'position_avg_cost') return adviceNum(value, 4)
   if (key === 'ma_order' || key === 'stop_candle' || key === 'anchor_date') return value || '—'
   if (key === 'volume' || key === 'turnover') return formatCount(value)
   if (key === 'illiq') return adviceNum(value, 3)
@@ -3220,7 +3299,7 @@ const limitForm = reactive({
 })
 
 function openStopModal(record) {
-  stopModalRecord.value = record
+  stopModalSymbol.value = record.symbol
   stopForm.stopPrice = record.stop_price == null ? null : toNumber(record.stop_price)
   const qty = record.stop_qty == null ? null : toNumber(record.stop_qty)
   stopForm.stopQty =
@@ -3253,10 +3332,13 @@ async function saveStopModal() {
       stop_price: stopPrice,
       stop_qty: stopQty,
     })
-    record.stop_price = saved.stop_price
-    record.stop_qty = saved.stop_qty
-    record.take_profit_price = saved.take_profit_price
-    applyLimitFields(record, saved)
+    const current = (data.value.items || []).find((row) => row.symbol === record.symbol)
+    if (current) {
+      current.stop_price = saved.stop_price
+      current.stop_qty = saved.stop_qty
+      current.take_profit_price = saved.take_profit_price
+      applyLimitFields(current, saved)
+    }
     message.success(stopPrice == null && stopQty == null ? '已清除止损' : '止损已保存')
     stopModalOpen.value = false
   } catch (err) {
@@ -3273,31 +3355,36 @@ async function clearStopModal() {
 }
 
 function confirmAdoptLevel(kind) {
-  const brief = trendBook.value?.brief
   const symbol = trendSymbol.value
-  const price = kind === 'stop' ? brief?.stop_price : brief?.target_price
-  if (!symbol || price == null) return
-  const label = kind === 'stop' ? '止损' : '止盈'
+  const target = kind === 'target'
+  const level = trendStopLevels.value.find((item) => item.key === kind)
+  const price = target ? trendTargetPrice.value : level?.price
+  if (!symbol || !trendHasPosition.value || price == null || !Number.isFinite(Number(price)) || Number(price) <= 0) return
+  const label = target ? '参考止盈' : level.label
+  const setting = target ? '止盈' : '止损'
   const ticker = tickerOf(symbol)
-  const shown = adviceNum(price)
+  const shown = stopPriceText(price)
   Modal.confirm({
-    title: `把 ${ticker} 的${label}设为 ${shown}？`,
-    content: `确认后写入这只股票的${label}。`,
+    title: `把 ${ticker} 的自设${setting}设为 ${shown}？`,
+    content: `确认后将${label}写入自设${setting}。策略值仍自动更新，自设值不会自动覆盖，也不自动下单。`,
     okText: '确认',
     cancelText: '取消',
     centered: true,
     async onOk() {
       const payload = { symbol }
-      if (kind === 'stop') payload.stop_price = Number(price)
-      else payload.take_profit_price = Number(price)
+      if (target) payload.take_profit_price = Number(price)
+      else payload.stop_price = Number(price)
       const saved = await updateHoldingStop(payload)
-      const row = data.value.items.find((item) => item.symbol === symbol)
-      if (row) {
+      const rows = [
+        data.value.items.find((item) => item.symbol === symbol),
+        trendScope.value.find((item) => item.symbol === symbol),
+      ].filter(Boolean)
+      for (const row of rows) {
         row.stop_price = saved.stop_price
         row.stop_qty = saved.stop_qty
         row.take_profit_price = saved.take_profit_price
       }
-      message.success(`已把 ${ticker} 的${label}设为 ${shown}`)
+      message.success(`已把 ${ticker} 的自设${setting}设为 ${shown}`)
     },
   })
 }
@@ -3360,9 +3447,18 @@ function openAddPositionCalculator(record) {
   addPositionRecord.value = record
   addPositionForm.amount = null
   addPositionForm.targetPnlPct = null
+  targetPnlNegative.value = false
   addPositionForm.stopPrice =
     toNumber(record.last_price) > 0 ? toNumber(record.last_price) : null
   addPositionOpen.value = true
+}
+
+function toggleTargetPnlSign() {
+  targetPnlNegative.value = !targetPnlNegative.value
+  if (addPositionForm.targetPnlPct != null) {
+    const magnitude = Math.abs(addPositionForm.targetPnlPct)
+    addPositionForm.targetPnlPct = targetPnlNegative.value ? -magnitude : magnitude
+  }
 }
 
 function holdingSnapshot(record) {
@@ -3784,6 +3880,9 @@ watch(subTab, () => {
   pagination.current = 1
   load()
 })
+watch(stopModalRecord, (record) => {
+  if (stopModalOpen.value && !record) stopModalOpen.value = false
+})
 watch(priceModalOpen, (open) => {
   if (!open) disposePriceChart()
 })
@@ -3835,9 +3934,16 @@ onMounted(() => {
   loadSentiment()
   loadCnDesk()
   loadCnFlow()
+  holdingStopTimer = window.setInterval(() => {
+    if (subTab.value === 'positions' && !isMarketOpen(store.market)) {
+      autoRefreshQuotes({ allowClosed: true })
+    }
+  }, 60_000)
   window.addEventListener('resize', onViewportResize)
 })
 onUnmounted(() => {
+  holdingsLoadToken += 1
+  window.clearInterval(holdingStopTimer)
   window.removeEventListener('resize', onViewportResize)
   disposePriceChart()
   disposeSentimentChart()
@@ -4483,7 +4589,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="holding-stop-stack"
-              title="设置止损"
+              title="建议和必须止损跟随策略自动更新；点击设置独立的自设止损"
               @click.stop="openStopModal(record)"
             >
               <span class="holding-stop-tag is-suggest">
@@ -4601,8 +4707,8 @@ onUnmounted(() => {
       <div v-if="armsLoading" class="arms-empty">正在读取最近 22 个交易日</div>
       <div v-else-if="!armsDisplayBoard.ready" class="arms-empty">这段行情还没有汇总出来</div>
       <div v-else class="arms-board">
-        <div v-if="armsDisplayBoard.focusLabel" class="arms-focus-bar">
-          <span>正在查看 {{ armsDisplayBoard.focusLabel }} 的宽广度和阿姆士</span>
+        <div v-if="armsDisplayBoard.sessionLabel" class="arms-focus-bar">
+          <span>数据截至 {{ armsDisplayBoard.sessionLabel }} · 同日期、同范围解读</span>
         </div>
         <section class="arms-compare">
           <div v-for="col in armsCompareColumns" :key="col.tone" class="arms-compare-col" :class="`is-${col.tone}`">
@@ -4645,23 +4751,23 @@ onUnmounted(() => {
               <article>
                 <div class="arms-card-head">
                   <h3>阿姆士指数 <small>(Arms Index / TRIN)</small></h3>
-                  <span class="arms-tag is-reverse">反向指标</span>
+                  <span class="arms-tag is-reverse">平均成交结构</span>
                   <em :class="`is-${col.board.trin.tone}`">{{ col.board.trin.text }}</em>
                 </div>
                 <div class="arms-card-main">
                   <div>
                     <p>
-                      {{ col.board.focusLabel ? `${col.board.focusLabel} TRIN` : '实时 TRIN' }} = (A / D) ÷ (AV / DV)
+                      {{ col.board.phase === 'live' ? '盘中' : '单日' }} TRIN（{{ col.board.basis }}）= (A / D) ÷ (AV / DV)
                     </p>
                     <div class="arms-figure">
                       <strong>{{ col.board.arms == null ? '—' : col.board.arms.toFixed(2) }}</strong>
                       <span v-if="col.board.adRatio != null && col.board.volRatio != null">
-                        涨跌比 {{ col.board.adRatio.toFixed(2) }} ÷ 量比 {{ col.board.volRatio.toFixed(2) }}
+                        涨跌比 {{ col.board.adRatio.toFixed(2) }} ÷ {{ col.board.basis === '成交额' ? '额比' : '量比' }} {{ col.board.volRatio.toFixed(2) }}
                       </span>
                     </div>
                   </div>
                   <div class="is-side">
-                    <p>涨跌均额比</p>
+                    <p>{{ col.board.basis === '成交量' ? '涨跌均量比' : '涨跌均额比' }}</p>
                     <b :class="col.board.avgAmountHint?.tone === 'up' ? 'is-up' : col.board.avgAmountHint?.tone === 'down' ? 'is-down' : ''">
                       {{ col.board.avgAmountRatio == null ? '—' : col.board.avgAmountRatio.toFixed(2) }}
                     </b>
@@ -4671,11 +4777,11 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <div class="arms-gauge-scale">
-                  <span>0.2 极度超买</span>
-                  <span>0.6 多头强势</span>
-                  <span>1.0 多空均衡</span>
-                  <span>1.6 空头抛压</span>
-                  <span class="is-panic">2.0+ 恐慌超卖底</span>
+                  <span>0.2 涨侧极高</span>
+                  <span>0.6 涨侧偏高</span>
+                  <span>1.0 平均成交接近</span>
+                  <span>1.6 跌侧偏高</span>
+                  <span class="is-panic">2.0+ 跌侧极高</span>
                 </div>
                 <div class="arms-gauge">
                   <i class="is-one"></i>
@@ -4683,11 +4789,11 @@ onUnmounted(() => {
                   <b :style="{ left: col.board.trinLeft }"></b>
                 </div>
                 <div class="arms-ratio-scale">
-                  <span>≥2.0 涨侧极热</span>
-                  <span>≥1.3 涨侧占优</span>
-                  <span>≈1.0 均额均衡</span>
-                  <span>≤0.77 跌侧占优</span>
-                  <span>≤0.5 跌侧极热</span>
+                  <span>≥2.0 涨侧平均显著偏高</span>
+                  <span>≥1.3 涨侧平均偏高</span>
+                  <span>≈1.0 两侧接近</span>
+                  <span>≤0.77 跌侧平均偏高</span>
+                  <span>≤0.5 跌侧平均显著偏高</span>
                 </div>
               </article>
             </section>
@@ -4697,12 +4803,13 @@ onUnmounted(() => {
           <span class="arms-synergy-icon">{{ armsVerdictBoard.verdict.icon }}</span>
           <div>
             <p>
-              宽广度 × 单日 TRIN 交叉验证结论：
+              宽广度 × 单日 TRIN 联合解读：
               <strong>{{ armsVerdictBoard.verdict.title }}</strong>
             </p>
             <span>{{ armsVerdictBoard.verdict.desc }}</span>
           </div>
         </section>
+        <p class="sentiment-note">这是同日读数的描述性规则，不是回测或统计交叉验证。TRIN 比较两侧平均成交，不代表资金净流入或净流出；美股按成交股数、A 股按成交额自算，阈值未做分市场校准。缺少 MA20 占比时，只展示已有读数，不给联合结论。</p>
         <section class="arms-chart-card">
           <div class="arms-chart-head">
             <div>
@@ -4735,7 +4842,7 @@ onUnmounted(() => {
               <template v-else>
                 <span><i class="is-index"></i>{{ armsDisplayBoard.indexName || '大盘指数' }}</span>
                 <span><i class="is-ratio"></i>% Above MA20</span>
-                <span><i class="is-panic"></i>TRIN≥2.0 恐慌底</span>
+                <span><i class="is-panic"></i>TRIN≥2.0 跌侧平均成交偏高</span>
                 <span><i class="is-full-ma5"></i>TRIN MA5</span>
               </template>
             </div>
@@ -4764,6 +4871,12 @@ onUnmounted(() => {
           :options="trendSelectOptions"
         />
       </div>
+      <a-alert
+        v-if="trendBook?.history_pending"
+        type="info"
+        show-icon
+        :message="trendBook.history_note"
+      />
       <div v-if="trendLatest" class="trend-marks">
         <span v-for="mark in trendMarks" :key="mark.text" class="trend-mark" :class="`is-${mark.tone}`">
           {{ mark.text }}
@@ -4772,39 +4885,46 @@ onUnmounted(() => {
           防守线从 {{ trendLatest.anchor_date }} 低点锚定
         </span>
       </div>
-      <div v-if="trendBook?.brief" class="trend-brief">
-        <p class="trend-brief-lead">{{ trendBook.brief.headline }}</p>
+      <div v-if="trendBrief" class="trend-brief">
+        <p class="trend-brief-lead">技术趋势：{{ trendBrief.headline }}</p>
         <div class="trend-brief-grid">
-          <article v-for="section in trendBook.brief.sections" :key="section.title">
+          <article v-for="section in trendBrief.sections" :key="section.title">
             <h3>{{ section.title }}</h3>
             <p>{{ section.trend }}</p>
             <p class="trend-brief-advice">{{ section.advice }}</p>
           </article>
         </div>
-        <p class="sentiment-note">{{ trendBook.brief.level_note }}</p>
+        <p class="sentiment-note">{{ trendBrief.level_note }}</p>
       </div>
-      <div v-if="trendBook?.brief && (trendBook.brief.stop_price != null || trendBook.brief.target_price != null)" class="trend-levels">
+      <div v-if="trendHolding" class="trend-levels">
           <button
-            v-if="trendBook.brief.stop_price != null"
+            v-for="level in trendStopLevels"
+            :key="level.key"
             type="button"
             class="is-stop"
-            title="点击后写入这只股票的止损"
-            @click="confirmAdoptLevel('stop')"
+            :disabled="level.price == null || Number(level.price) <= 0"
+            title="与持股列表相同；点击后可填入独立的自设止损"
+            @click="confirmAdoptLevel(level.key)"
           >
-            <span>{{ trendBook.brief.stop_hit ? '已破止损' : '止损' }}</span>
-            <strong>{{ adviceNum(trendBook.brief.stop_price) }}</strong>
+            <span>{{ level.label }}{{ level.hit ? ' · 已触及' : '' }}</span>
+            <strong>{{ stopPriceText(level.price) }}</strong>
           </button>
+          <div v-if="trendHasPosition && trendHolding.stop_price != null" class="is-stop">
+            <span>自设止损</span>
+            <strong>{{ stopPriceText(trendHolding.stop_price) }}</strong>
+          </div>
           <button
-            v-if="trendBook.brief.target_price != null"
+            v-if="trendTargetPrice != null"
             type="button"
             class="is-target"
-            title="点击后写入这只股票的止盈"
+            title="按当前持仓策略防守价计算；点击后可填入独立的自设止盈"
             @click="confirmAdoptLevel('target')"
           >
-            <span>止盈</span>
-            <strong>{{ adviceNum(trendBook.brief.target_price) }}</strong>
+            <span>参考止盈</span>
+            <strong>{{ stopPriceText(trendTargetPrice) }}</strong>
           </button>
         </div>
+      <p v-if="trendHolding" class="sentiment-note">{{ trendStopNote }}</p>
       <div v-if="trendCursor" class="trend-quote">
         <div class="trend-quote-head">
           <span class="trend-quote-date">{{ trendCursor.date }}</span>
@@ -4826,6 +4946,7 @@ onUnmounted(() => {
         <span class="is-ma10"><em>MA10</em><b>{{ adviceNum(trendCursor.ma10) }}</b></span>
         <span class="is-ma"><em>MA20</em><b>{{ adviceNum(trendCursor.ma20) }}</b></span>
         <span class="is-vwap"><em>AVWAP</em><b>{{ adviceNum(trendCursor.anchor_vwap) }}</b></span>
+        <span><em>持仓成本</em><b>{{ adviceNum(trendCursor.position_avg_cost, 4) }}</b></span>
         <span><em>Amihud</em><b>{{ adviceNum(trendCursor.illiq, 3) }}</b></span>
         <span><em>RSI</em><b>{{ adviceNum(trendCursor.rsi, 1) }}</b></span>
         <span><em>止损K线</em><b>{{ trendCursor.stop_candle || '—' }}</b></span>
@@ -4833,7 +4954,14 @@ onUnmounted(() => {
       <p v-if="trendCursor?.drawdown_pct != null && trendCursor?.rebound_pct != null" class="trend-swing">
         近 22 日从 {{ trendCursor.swing_high_date }} 高点回撤 {{ Number(trendCursor.drawdown_pct).toFixed(1) }}%，从 {{ trendCursor.swing_low_date }} 低点反弹 {{ Number(trendCursor.rebound_pct).toFixed(1) }}%
       </p>
+      <div v-if="trendBook?.points?.length" class="trend-trade-legend" aria-label="实际交易和策略信号图例">
+        <span><i class="is-buy">买</i>实际买入</span>
+        <span><i class="is-sell">卖</i>实际卖出</span>
+        <span><i class="is-buy is-signal">B</i>策略买入信号</span>
+        <span><i class="is-sell is-signal">S</i>策略卖出信号</span>
+      </div>
       <div ref="trendChartRef" class="trend-chart"></div>
+      <p class="sentiment-note trend-table-note">方块“买/卖”为实际成交，圆点 B/S 为策略信号，不代表已下单。同日同方向多笔成交按数量加权均价标一处，悬停或表格可看逐笔记录。成交价格未复权，跨分红、拆股时不能直接等同前复权行情。</p>
       <p class="sentiment-note trend-table-note">按交易日展示行情与指标；历史资金流、组合平价、PE 和 ERP 尚未保存，显示“—”。仓位上限按当日波动率计算。</p>
       <a-table
         class="trend-table"
@@ -4866,6 +4994,12 @@ onUnmounted(() => {
         </template>
         <template #bodyCell="{ column, record }">
           <span v-if="column.key === 'date'">{{ record.date }}</span>
+          <div v-else-if="column.key === 'trades'" class="trend-trades">
+            <a-tooltip v-for="trade in record.trades || []" :key="trade.id" :title="trendTradeDetail(trade)">
+              <span class="trend-trade" :class="{ 'is-buy': trade.side === 'Buy', 'is-sell': trade.side === 'Sell' }">{{ trendTradeText(trade) }}</span>
+            </a-tooltip>
+            <span v-if="!record.trades?.length" class="muted">—</span>
+          </div>
           <span v-else-if="column.key === 'signals'" class="signal-cell" :class="record.strategies?.some((signal) => signal.ready) ? 'is-fired' : 'is-none'">
             <template v-if="record.strategies?.some((signal) => signal.ready)">
               <b v-for="signal in record.strategies.filter((signal) => signal.ready)" :key="signal.id" class="signal-tag" :title="signal.detail">{{ signal.name }}</b>
@@ -4924,20 +5058,32 @@ onUnmounted(() => {
               style="width: 100%"
             />
           </label>
-          <label class="calculator-field">
-            <span>目标盈亏比例</span>
-            <a-input-number
-              v-model:value="addPositionForm.targetPnlPct"
-              :precision="2"
-              :step="1"
-              :controls="viewportWidth > 560"
-              inputmode="decimal"
-              addon-after="%"
-              placeholder="例如 10 或 -5"
-              style="width: 100%"
-            />
+          <div class="calculator-field">
+            <label for="calculator-target-pnl">目标盈亏比例</label>
+            <div class="calculator-target-input">
+              <a-button
+                v-if="viewportWidth <= 560"
+                class="calculator-sign-toggle"
+                :class="{ 'is-negative': targetPnlNegative }"
+                :aria-pressed="targetPnlNegative"
+                aria-label="切换目标盈亏正负号"
+                :title="targetPnlNegative ? '切换为盈利（正数）' : '切换为亏损（负数）'"
+                @click="toggleTargetPnlSign"
+              >{{ targetPnlNegative ? '− 亏损' : '+ 盈利' }}</a-button>
+              <a-input-number
+                id="calculator-target-pnl"
+                v-model:value="targetPnlInput"
+                :precision="2"
+                :step="1"
+                :controls="viewportWidth > 560"
+                inputmode="decimal"
+                addon-after="%"
+                :placeholder="viewportWidth > 560 ? '例如 10 或 -5' : '例如 5'"
+                style="width: 100%"
+              />
+            </div>
             <small :class="{ feasible: targetPnlPlan.feasible }">{{ targetPnlPlan.reason }}</small>
-          </label>
+          </div>
           <label class="calculator-field">
             <span>止损价（默认当前价）</span>
             <a-input-number
@@ -5033,10 +5179,10 @@ onUnmounted(() => {
               style="width: 100%"
             />
             <div class="stop-presets">
-              <a-button size="small" @click="fillStopFrom('suggested_stop_price')">
+              <a-button size="small" :disabled="stopModalRecord.suggested_stop_price == null" @click="fillStopFrom('suggested_stop_price')">
                 建议 {{ stopModalRecord.suggested_stop_price == null ? '—' : formatMoney(stopModalRecord.suggested_stop_price).replace(/ [A-Z]{3}$/, '') }}
               </a-button>
-              <a-button size="small" danger @click="fillStopFrom('mandatory_stop_price')">
+              <a-button size="small" danger :disabled="stopModalRecord.mandatory_stop_price == null" @click="fillStopFrom('mandatory_stop_price')">
                 必须 {{ stopModalRecord.mandatory_stop_price == null ? '—' : formatMoney(stopModalRecord.mandatory_stop_price).replace(/ [A-Z]{3}$/, '') }}
               </a-button>
             </div>
@@ -5062,6 +5208,7 @@ onUnmounted(() => {
             </div>
           </label>
         </div>
+        <p class="sentiment-note">建议、必须止损随策略自动更新；点击数值仅填入自设止损，保存后生效，不自动下单。建议线未启用或日线不足时显示 —。</p>
         <a-alert
           v-if="holdingStopHit({ ...stopModalRecord, stop_price: stopForm.stopPrice }, 'stop_price')"
           type="error"
@@ -5427,8 +5574,8 @@ onUnmounted(() => {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 14px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #f7f9fc 0%, #eef3ff 100%);
-  border: 1px solid #e5eaf4;
+  background: linear-gradient(135deg, var(--panel) 0%, var(--chip) 100%);
+  border: 1px solid var(--border);
 }
 
 .calculator-overview > div,
@@ -5440,7 +5587,8 @@ onUnmounted(() => {
 
 .calculator-overview span,
 .calculator-result span,
-.calculator-field > span {
+.calculator-field > span,
+.calculator-field > label {
   color: var(--muted);
   font-size: 12px;
 }
@@ -5496,14 +5644,37 @@ onUnmounted(() => {
   gap: 7px;
 }
 
+.calculator-target-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.calculator-target-input > :deep(.ant-input-number-group-wrapper) {
+  flex: 1;
+  min-width: 0;
+}
+
+.calculator-sign-toggle {
+  flex-shrink: 0;
+  min-width: 88px;
+  min-height: 42px;
+  color: var(--green);
+}
+
+.calculator-sign-toggle.is-negative {
+  color: var(--red);
+}
+
 .calculator-field small {
-  color: #6d7482;
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.45;
 }
 
 .calculator-field small.feasible {
-  color: #315ea8;
+  color: color-mix(in srgb, var(--blue) 60%, var(--text));
   font-weight: 650;
 }
 
@@ -6934,6 +7105,48 @@ onUnmounted(() => {
   font-weight: 650;
 }
 
+.trend-trade-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 10px 0 6px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.trend-trade-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.trend-trade-legend i {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  color: #fff;
+  font-size: 10px;
+  font-style: normal;
+}
+
+.trend-trade-legend .is-buy { background: #2962ff; }
+.trend-trade-legend .is-sell { background: #f23645; }
+.trend-trade-legend .is-signal { border-radius: 50%; }
+
+.trend-trades {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.trend-trade { overflow-wrap: anywhere; }
+.trend-trade.is-buy { color: #2962ff; }
+.trend-trade.is-sell { color: #f23645; }
+
 .trend-swing {
   margin: 0 0 10px;
   color: var(--text);
@@ -7009,6 +7222,7 @@ onUnmounted(() => {
 
 .trend-levels {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   width: 100%;
   margin-bottom: 8px;
@@ -7017,11 +7231,11 @@ onUnmounted(() => {
 .trend-levels div,
 .trend-levels button {
   display: flex;
-  flex: 1 1 0;
+  flex: 1 1 160px;
   align-items: baseline;
   justify-content: center;
   gap: 8px;
-  min-width: 0;
+  min-width: 140px;
   padding: 10px 12px;
   border-radius: 10px;
   font: inherit;
@@ -7031,7 +7245,12 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
-.trend-levels button:hover {
+.trend-levels button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.trend-levels button:hover:not(:disabled) {
   filter: brightness(0.97);
 }
 

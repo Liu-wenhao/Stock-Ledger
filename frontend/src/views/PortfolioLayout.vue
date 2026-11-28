@@ -2,7 +2,19 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
-import { MenuOutlined } from '@ant-design/icons-vue'
+import {
+  AimOutlined,
+  BarChartOutlined,
+  CheckOutlined,
+  DashboardOutlined,
+  DownOutlined,
+  HistoryOutlined,
+  LineChartOutlined,
+  MenuOutlined,
+  ReadOutlined,
+  SwapOutlined,
+  WalletOutlined,
+} from '@ant-design/icons-vue'
 import SummaryCards from '@/components/SummaryCards.vue'
 import { usePortfolioStore } from '@/stores/portfolio'
 import { useAuthStore } from '@/stores/auth'
@@ -50,13 +62,14 @@ const markets = [
 ]
 
 const menuItems = [
-  { id: 'overview', label: '概览' },
-  { id: 'stats', label: '统计' },
-  { id: 'holdings', label: '持股' },
-  { id: 'review', label: '复盘' },
-  { id: 'strategy', label: '策略' },
-  { id: 'trades', label: '交易' },
-  { id: 'analysis', label: '分析' },
+  { id: 'overview', label: '概览', icon: DashboardOutlined },
+  { id: 'stats', label: '统计', icon: BarChartOutlined },
+  { id: 'holdings', label: '持股', icon: WalletOutlined },
+  { id: 'review', label: '复盘', icon: HistoryOutlined },
+  { id: 'strategy', label: '策略', icon: AimOutlined },
+  { id: 'trades', label: '交易', icon: SwapOutlined },
+  { id: 'analysis', label: '分析', icon: LineChartOutlined },
+  { id: 'research', label: '资讯研究', icon: ReadOutlined },
 ]
 
 const selectedMenuKeys = computed(() => menuItems.some((item) => item.id === route.name) ? [route.name] : [])
@@ -133,7 +146,12 @@ onUnmounted(() => {
           <a-menu class="desktop-menu" mode="horizontal" :selected-keys="selectedMenuKeys" @click="navigateMenu">
             <a-menu-item v-for="item in menuItems" :key="item.id">{{ item.label }}</a-menu-item>
           </a-menu>
-          <a-dropdown v-model:open="mobileMenuOpen" :trigger="['click']" placement="bottomLeft">
+          <a-dropdown
+            v-model:open="mobileMenuOpen"
+            :trigger="['click']"
+            placement="bottomLeft"
+            overlay-class-name="mobile-menu-dropdown"
+          >
             <button
               type="button"
               class="mobile-menu-trigger"
@@ -141,12 +159,23 @@ onUnmounted(() => {
               :aria-expanded="mobileMenuOpen"
               :aria-label="`主菜单，当前${activeMenuLabel}`"
             >
-              <MenuOutlined />
-              <span>{{ activeMenuLabel }}</span>
+              <MenuOutlined aria-hidden="true" />
+              <span class="mobile-menu-label">{{ activeMenuLabel }}</span>
+              <DownOutlined class="mobile-menu-caret" aria-hidden="true" />
             </button>
             <template #overlay>
               <a-menu class="mobile-menu-options" :selected-keys="selectedMenuKeys" @click="navigateMenu">
-                <a-menu-item v-for="item in menuItems" :key="item.id">{{ item.label }}</a-menu-item>
+                <a-menu-item
+                  v-for="item in menuItems"
+                  :key="item.id"
+                  :aria-current="item.id === route.name ? 'page' : undefined"
+                >
+                  <span class="mobile-menu-option">
+                    <component :is="item.icon" class="mobile-menu-option-icon" aria-hidden="true" />
+                    <span class="mobile-menu-option-label">{{ item.label }}</span>
+                    <CheckOutlined v-if="item.id === route.name" class="mobile-menu-check" aria-hidden="true" />
+                  </span>
+                </a-menu-item>
               </a-menu>
             </template>
           </a-dropdown>
@@ -262,25 +291,114 @@ onUnmounted(() => {
   justify-content: center;
   gap: 8px;
   max-width: 100%;
-  height: 36px;
-  padding: 0 10px;
+  height: 40px;
+  padding: 0 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--chip);
+  border-radius: 10px;
+  background: var(--panel);
   color: var(--text);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease;
 }
 
-.mobile-menu-trigger span:last-child {
+.mobile-menu-trigger[aria-expanded='true'] {
+  border-color: color-mix(in srgb, var(--green) 40%, var(--border));
+  background: color-mix(in srgb, var(--green) 8%, var(--panel));
+  color: color-mix(in srgb, var(--green) 72%, var(--text));
+}
+
+.mobile-menu-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.mobile-menu-options {
-  min-width: 148px;
+.mobile-menu-caret {
+  margin-left: 2px;
+  color: var(--muted);
+  font-size: 10px;
+  transition: transform 0.18s ease;
+}
+
+.mobile-menu-trigger[aria-expanded='true'] .mobile-menu-caret {
+  color: inherit;
+  transform: rotate(180deg);
+}
+
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu) {
+  width: 216px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 100px - env(safe-area-inset-bottom, 0px));
+  padding: 6px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(19, 23, 34, 0.14), 0 3px 8px rgba(19, 23, 34, 0.06);
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item) {
+  min-height: 44px;
+  margin: 2px 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 24px;
+  touch-action: manipulation;
+}
+
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item:hover),
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-active) {
+  background: var(--chip);
+}
+
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-selected),
+:global(.mobile-menu-dropdown.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-selected:hover) {
+  background: color-mix(in srgb, var(--green) 12%, var(--panel));
+  color: color-mix(in srgb, var(--green) 72%, var(--text));
+  font-weight: 600;
+}
+
+.mobile-menu-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.mobile-menu-option-icon {
+  flex: none;
+  color: var(--muted);
+  font-size: 17px;
+}
+
+.mobile-menu-option-label {
+  flex: 1;
+}
+
+.mobile-menu-check {
+  flex: none;
+  font-size: 14px;
+}
+
+:global(.mobile-menu-dropdown .ant-dropdown-menu-item-selected .mobile-menu-option-icon) {
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-menu-trigger,
+  .mobile-menu-caret {
+    transition: none;
+  }
 }
 
 .top-controls {

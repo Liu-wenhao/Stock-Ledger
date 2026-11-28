@@ -192,6 +192,9 @@ class MarketBarStoreTest(unittest.TestCase):
 
         def fake_refresh(db, market, symbols, **kwargs):
             seen.append(list(symbols))
+            ids = market_bars.symbol_ids(db, market)
+            # Today's snapshot must already be committed before A-share rewrite.
+            self.assertIsNotNone(db.get(MarketBar, (ids["sh600000"], day)))
             return len(symbols)
 
         original = market_bars.refresh_symbols
@@ -231,6 +234,45 @@ class MarketBarStoreTest(unittest.TestCase):
             market_bars.refresh_symbols = original
 
         self.assertEqual(seen, [["sh600000"]])
+        ids = market_bars.symbol_ids(self.db, "cn")
+        bar = self.db.get(MarketBar, (ids["sh600000"], day))
+        self.assertEqual(float(bar.close), 11.0)
+
+    def test_us_prev_close_mismatch_does_not_reload_history(self):
+        day = date(2026, 11, 20)
+        self._name("us", "AAPL", [10.0, 10.5], day - timedelta(days=1))
+        seen: list[list[str]] = []
+
+        def fake_refresh(db, market, symbols, **kwargs):
+            seen.append(list(symbols))
+            return len(symbols)
+
+        original = market_bars.refresh_symbols
+        market_bars.refresh_symbols = fake_refresh
+        try:
+            written = market_bars.append_session(
+                self.db,
+                "us",
+                day,
+                [
+                    {
+                        "symbol": "AAPL",
+                        "venue": 105,
+                        "price": 11.0,
+                        "volume": 100,
+                        "amount": None,
+                        "prev_close": 9.8,
+                    }
+                ],
+            )
+        finally:
+            market_bars.refresh_symbols = original
+
+        self.assertEqual(written, 1)
+        self.assertEqual(seen, [])
+        ids = market_bars.symbol_ids(self.db, "us")
+        bar = self.db.get(MarketBar, (ids["AAPL"], day))
+        self.assertEqual(float(bar.close), 11.0)
 
     def test_replace_bars_overwrites_history(self):
         day = date(2026, 11, 20)
@@ -251,6 +293,39 @@ class MarketBarStoreTest(unittest.TestCase):
             (day - timedelta(days=1), 9.5, 50),
             (day, 12.0, 60),
         ])
+
+    def test_us_history_falls_back_to_yahoo_auto_adjust(self):
+        start = date(2026, 11, 18)
+        end = date(2026, 11, 20)
+        frame = pd.DataFrame(
+            {
+                "Open": [10.0, 10.5, 11.0],
+                "High": [10.5, 11.0, 11.5],
+                "Low": [9.5, 10.0, 10.5],
+                "Close": [10.2, 10.8, 11.2],
+                "Volume": [100, 120, 140],
+            },
+            index=pd.to_datetime(["2026-11-18", "2026-11-19", "2026-11-20"]),
+        )
+
+        class FakeTicker:
+            def history(self, **kwargs):
+                self.kwargs = kwargs
+                return frame
+
+        with patch("akshare.stock_us_daily", side_effect=RuntimeError("sina down")), patch(
+            "yfinance.Ticker", return_value=FakeTicker()
+        ):
+            rows = market_bars._history("us", "AAPL", start, end)
+
+        self.assertEqual(
+            [(day, close, volume) for day, close, volume, *_rest in rows],
+            [
+                (date(2026, 11, 18), 10.2, 100),
+                (date(2026, 11, 19), 10.8, 120),
+                (date(2026, 11, 20), 11.2, 140),
+            ],
+        )
 
     def test_filter_writable_bars_drops_prices_outside_column_range(self):
         day = date(2026, 11, 20)

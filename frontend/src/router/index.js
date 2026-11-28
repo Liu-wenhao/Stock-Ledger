@@ -47,6 +47,11 @@ const router = createRouter({
           component: () => import('@/views/AnalysisView.vue'),
         },
         {
+          path: 'research',
+          name: 'research',
+          component: () => import('@/views/ResearchView.vue'),
+        },
+        {
           path: 'review',
           name: 'review',
           component: () => import('@/views/ReviewView.vue'),
