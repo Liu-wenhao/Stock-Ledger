@@ -126,8 +126,9 @@ def _run_eastmoney(action: Callable[[], Any]) -> Any:
 def _yahoo_symbol(symbol: str) -> str | None:
     if market_of(symbol) != "us":
         return None
-    _exchange, ticker = split_symbol(symbol)
-    return ticker or None
+    from app.services.symbols import listed_ticker
+
+    return listed_ticker(symbol)
 
 
 def _hk_ticker(symbol: str) -> str | None:
@@ -402,6 +403,16 @@ def fetch_daily_bars(symbol: str) -> list[dict]:
                 bars = replacement
         except Exception as exc:
             logger.warning("Baostock 日线失败 %s: %s", symbol, exc)
+    if kind == "cn" and len(bars) < 30:
+        try:
+            from app.services import hithink_finance
+
+            if hithink_finance.configured():
+                replacement = hithink_finance.fetch_daily_bars(symbol)
+                if len(replacement) > len(bars):
+                    bars = replacement
+        except Exception as exc:
+            logger.warning("同花顺金融数据日线失败 %s: %s", symbol, exc)
     if kind == "hk" and len(bars) < 30:
         extra = _longbridge_bars(symbol)
         if len(extra) > len(bars):
@@ -794,7 +805,7 @@ def _fetch_quotes_uncached(symbols: list[str]) -> dict[str, dict[str, Any]]:
     live_local = [
         symbol for symbol in local
         if (market_of(symbol) == "cn" and (not cn_session_closed() or unfinished_session(symbol) is not None))
-        or (market_of(symbol) == "hk" and not hk_session_closed())
+        or (market_of(symbol) == "hk" and (not hk_session_closed() or unfinished_session(symbol) is not None))
     ]
     if live_local:
         try:
@@ -825,6 +836,18 @@ def _fetch_quotes_uncached(symbols: list[str]) -> dict[str, dict[str, Any]]:
             out.update({symbol: quote for symbol, quote in _fetch_cn_hk_quotes(missing_local).items() if not _incomplete(quote)})
         except Exception as exc:
             logger.warning("Tencent local quote fallback failed: %s", exc)
+    cn_gaps = [symbol for symbol in symbols if market_of(symbol) == "cn" and _incomplete(out.get(symbol))]
+    if cn_gaps:
+        try:
+            from app.services import hithink_finance
+
+            if hithink_finance.configured():
+                filled = hithink_finance.fetch_quotes(cn_gaps)
+                for symbol, quote in filled.items():
+                    if not _incomplete(quote):
+                        out[symbol] = quote
+        except Exception as exc:
+            logger.warning("同花顺金融数据行情失败: %s", exc)
     return out
 
 

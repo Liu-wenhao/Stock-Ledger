@@ -11,12 +11,75 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.models.entities import DailyNav, SymbolMeta, Trade
 from app.services.market import get_history_closes, get_quotes
-from app.services.market_scope import market_currency
+from app.services.market_scope import current_market, market_currency
 from app.services.price_history import load_history_closes
 from app.services.symbols import exchange_of
 
 ZERO = Decimal("0")
 settings = get_settings()
+ASSET_CLASSES = ("stock", "bond")
+
+
+def _asset_class(meta: SymbolMeta | None) -> str:
+    value = meta.asset_class if meta is not None else None
+    return value if value in ASSET_CLASSES else "stock"
+
+
+def _is_bond(row: dict) -> bool:
+    return row.get("asset_class") == "bond"
+
+
+def split_open_book(items: list[dict]) -> dict[str, Decimal]:
+    """Stock book is the portfolio. Open bonds stay in their own totals."""
+    stock_value = bond_value = stock_pnl = bond_pnl = ZERO
+    for item in items:
+        if item.get("closed"):
+            continue
+        value = _dec(item.get("market_value"))
+        pnl = _dec(item.get("total_pnl"))
+        if _is_bond(item):
+            bond_value += value
+            bond_pnl += pnl
+        else:
+            stock_value += value
+            stock_pnl += pnl
+    return {
+        "stock_value": stock_value,
+        "bond_value": bond_value,
+        "stock_pnl": stock_pnl,
+        "bond_pnl": bond_pnl,
+    }
+
+
+def quote_book_day_change(items: list[dict]) -> tuple[Decimal, Decimal]:
+    """Today's portfolio P/L from each holding's quote versus the previous close.
+
+    Same figure as the 日涨跌 column: shares carried from the previous session,
+    marked at the current price. Bonds stay out of the portfolio.
+    """
+    amount = ZERO
+    base = ZERO
+    for item in items:
+        if item.get("closed") or _is_bond(item):
+            continue
+        change = item.get("day_change")
+        if change is not None:
+            amount += _dec(change)
+        anchor = item.get("day_change_base")
+        if anchor is not None and _dec(anchor) > ZERO:
+            base += _dec(anchor)
+    return amount, base
+
+
+def _book_cash(state: "PortfolioState") -> Decimal:
+    """Cash for the active market book.
+
+    A CN/HK book with no deposit or withdrawal is positions-only, so cash stays 0
+    instead of the financed negative balance from buys. Tagged HKD/CNY deposits count.
+    """
+    if current_market() != "us" and state.deposits == ZERO and state.withdrawals == ZERO:
+        return ZERO
+    return state.cash
 
 
 @dataclass
@@ -120,6 +183,22 @@ def us_equity_session_date(now: datetime | None = None) -> date:
     return _us_session_date_from_et(_as_et(now, "America/New_York"))
 
 
+def book_session_date(now: datetime | None = None) -> date:
+    """Session date of the book on screen. Hong Kong and A-shares use their own clock."""
+    from app.services.market_scope import current_market
+
+    market = current_market()
+    if market not in {"hk", "cn"}:
+        return us_equity_session_date(now)
+    from app.services.trading_sessions import completed_session, unfinished_session
+
+    live = unfinished_session(market, now)
+    if live is not None:
+        return live
+    done = completed_session(market, now)
+    return done or us_equity_session_date(now)
+
+
 def trade_us_session_date(dt: datetime) -> date:
     """
     Map a trade's closing_time to the US equity session date.
@@ -210,6 +289,15 @@ def apply_trade(state: PortfolioState, trade: Trade) -> None:
                 pos.cycle_trade_count += 1
             else:
                 pos.closed_cycles_pnl += amount
+        return
+    if side == "Bonus":
+        if not symbol or qty <= ZERO:
+            return
+        pos = state.positions.setdefault(symbol, PositionState())
+        pos.quantity += qty
+        if pos.quantity > ZERO:
+            pos.avg_price = pos.cost_basis / pos.quantity
+        pos.cycle_trade_count += 1
         return
     if not symbol:
         return
@@ -349,6 +437,47 @@ def load_trades(db: Session, portfolio_id: int = 1) -> list[Trade]:
     return [row for row in rows if in_market(row.symbol)]
 
 
+def _mark_hk_session_closes(db: Session, quotes: dict[str, dict]) -> None:
+    """After the Hong Kong close, mark holdings with the stored session close.
+
+    The quote cache can keep an earlier tick. Lunch still belongs to the live session.
+    """
+    from app.services.bars import session_closed
+    from app.services.market_scope import market_of
+    from app.services.price_history import history_through, load_history_closes, unfinished_session
+
+    closed = [
+        symbol
+        for symbol in quotes
+        if market_of(symbol) == "hk" and unfinished_session(symbol) is None and session_closed(symbol)
+    ]
+    if not closed:
+        return
+    through_by_symbol = {symbol: history_through(symbol) for symbol in closed}
+    start = min(through_by_symbol.values()) - timedelta(days=10)
+    end = max(through_by_symbol.values())
+    series = load_history_closes(db, closed, start, end)
+    for symbol, through in through_by_symbol.items():
+        closes = series.get(symbol) or {}
+        key = through.isoformat()
+        close = closes.get(key)
+        if close is None:
+            continue
+        prior = [day for day in closes if day < key]
+        prev = closes[max(prior)] if prior else quotes[symbol].get("prev_close")
+        price = _dec(close)
+        prev_price = _dec(prev) if prev is not None else None
+        change = price - prev_price if prev_price is not None else None
+        quote = quotes[symbol]
+        quote["price"] = price
+        quote["prev_close"] = prev_price
+        quote["change"] = change
+        quote["change_percent"] = (
+            change / prev_price * Decimal("100") if change is not None and prev_price not in (None, ZERO) else None
+        )
+        quote["price_as_of"] = datetime.combine(through, datetime.min.time().replace(hour=16))
+
+
 def compute_holdings(
     db: Session,
     portfolio_id: int = 1,
@@ -362,6 +491,7 @@ def compute_holdings(
             trades_by_symbol.setdefault(t.symbol.upper(), []).append(t)
     symbols = list(state.positions.keys())
     quotes = get_quotes(db, symbols)
+    _mark_hk_session_closes(db, quotes)
     metas = {
         m.symbol: m
         for m in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(symbols)).all()
@@ -439,6 +569,7 @@ def compute_holdings(
         row = {
             "symbol": sym,
             "name": metas.get(sym).name if metas.get(sym) else None,
+            "asset_class": _asset_class(metas.get(sym)),
             "logo_url": metas.get(sym).logo_url if metas.get(sym) else None,
             "exchange": exchange_of(sym),
             "quantity": pos.quantity,
@@ -476,9 +607,14 @@ def compute_holdings(
     if include_closed:
         items.extend(closed_items)
 
+    stock_mv = sum(
+        (row["market_value"] for row in items if row["quantity"] > 0 and not _is_bond(row)),
+        ZERO,
+    )
     for row in items:
-        if row["quantity"] > 0 and total_mv > 0:
-            row["allocation"] = row["market_value"] / total_mv * Decimal("100")
+        # Bonds are a separate book, so they take no share of the portfolio.
+        if row["quantity"] > 0 and not _is_bond(row) and stock_mv > 0:
+            row["allocation"] = row["market_value"] / stock_mv * Decimal("100")
         else:
             row["allocation"] = ZERO
 
@@ -486,7 +622,7 @@ def compute_holdings(
     return {
         "items": items,
         "total_market_value": total_mv,
-        "cash": state.cash,
+        "cash": _book_cash(state),
         "state": state,
         "quotes": quotes,
     }
@@ -580,7 +716,7 @@ def compute_closed_holdings(db: Session, portfolio_id: int = 1) -> dict:
         "total_realized_cost": total_realized_cost,
         "total_buy_amount": total_buy_amount,
         "total_sell_amount": total_sell_amount,
-        "cash": state.cash,
+        "cash": _book_cash(state),
         "total_market_value": ZERO,
     }
 
@@ -704,19 +840,32 @@ def compute_cumulative_holdings(db: Session, portfolio_id: int = 1) -> dict:
     }
 
 
+def _prior_session_nav(db: Session, portfolio_id: int, session_day: date) -> tuple[Decimal | None, Decimal | None]:
+    """Previous session cumulative P/L and portfolio value, same rows as the stats calendar."""
+    rows = build_nav_series(db, portfolio_id)
+    prior = [row for row in rows if row.nav_date < session_day and row.nav_date.weekday() < 5]
+    if not prior:
+        return None, None
+    last = prior[-1]
+    return _dec(last.total_pnl), _dec(last.total_value)
+
+
 def compute_summary(db: Session, portfolio_id: int = 1) -> dict:
     data = compute_holdings(db, portfolio_id, include_closed=True)
     state: PortfolioState = data["state"]
     open_items = [i for i in data["items"] if not i.get("closed")]
-    closed_items = [i for i in data["items"] if i.get("closed")]
-    holdings_value = data["total_market_value"]
-    cash = state.cash
-    # Total equity (holdings + cash); KPI「投资组合金额」uses holdings_value only
-    portfolio_value = holdings_value + cash
+    book = split_open_book(open_items)
+    # 投资组合金额 is the stock book. Bonds are reported beside it.
+    holdings_value = book["stock_value"]
+    bond_value = book["bond_value"]
+    account_holdings = holdings_value + bond_value
+    cash = _book_cash(state)
+    # Account equity still includes bonds, so 累计盈亏 and 较前一天 stay reconcilable.
+    portfolio_value = account_holdings + cash
 
-    # 持仓盈亏: 仍持仓标的的当前周期盈亏之和
+    # 持仓盈亏: 股票当前周期盈亏。债券盈亏只出现在债券合计里。
     # 清仓盈亏: 所有已结束周期盈亏之和（含后来又重开的标的的历史清仓）
-    open_pnl = sum((_dec(i["total_pnl"]) for i in open_items), ZERO)
+    open_pnl = book["stock_pnl"]
     closed_pnl = sum((p.closed_cycles_pnl for p in state.positions.values()), ZERO)
     closed_cost = sum((p.closed_cycles_cost for p in state.positions.values()), ZERO)
     cost_open = sum((_dec(i["lot_cost_basis"]) for i in open_items), ZERO)
@@ -759,31 +908,23 @@ def compute_summary(db: Session, portfolio_id: int = 1) -> dict:
     )
     realized_pct = (closed_pnl / closed_cost * Decimal("100")) if closed_cost > ZERO else ZERO
 
-    day_change = sum((_dec(i["day_change"]) for i in open_items if i["day_change"] is not None), ZERO)
-    prev_mv = ZERO
-    for i in open_items:
-        base = i.get("day_change_base")
-        if base is not None and _dec(base) > ZERO:
-            prev_mv += _dec(base)
-            continue
-        # Same-session new lots have no yesterday book; skip them.
-        if i.get("day_change_percent") is None:
-            continue
-        chg = i.get("day_change")
-        pct = i.get("day_change_percent")
-        if chg is not None and pct is not None and _dec(pct) != ZERO:
-            prev_mv += _dec(chg) / (_dec(pct) / Decimal("100"))
-            continue
-        prev = _dec(i["prev_close"])
-        if prev > 0:
-            prev_mv += prev * i["quantity"]
+    # US 较前一天 matches the stats calendar. HK and A-share sessions are not that
+    # calendar, so their 今日盈亏 is the open book's quote move versus the previous close.
+    if current_market() in {"hk", "cn"}:
+        day_change, day_base = quote_book_day_change(open_items)
+    else:
+        prior_pnl, prior_value = _prior_session_nav(db, portfolio_id, us_equity_session_date())
+        if prior_pnl is None:
+            day_change = total_pnl
+            day_base = portfolio_value - day_change
+            if day_base <= ZERO:
+                day_base = portfolio_value
         else:
-            prev_mv += i["market_value"]
+            day_change = total_pnl - prior_pnl
+            day_base = prior_value if prior_value is not None and prior_value > ZERO else portfolio_value
+    day_change_pct = (day_change / day_base * Decimal("100")) if day_base > ZERO else ZERO
 
     realized = closed_pnl
-
-
-    day_change_pct = (day_change / prev_mv * Decimal("100")) if prev_mv > ZERO else ZERO
 
     # 年化收益率仍按投入本金口径，与指定的累计盈亏百分比公式分开计算。
     annualized_base = investment_total + holdings_value
@@ -805,6 +946,8 @@ def compute_summary(db: Session, portfolio_id: int = 1) -> dict:
     return {
         "portfolio_value": portfolio_value,
         "holdings_value": holdings_value,
+        "bond_value": bond_value,
+        "bond_pnl": book["bond_pnl"],
         "cash": cash,
         "unrealized_pnl": open_pnl,
         "unrealized_pnl_percent": open_pct.quantize(Decimal("0.01")),
@@ -928,9 +1071,8 @@ def build_nav_series(db: Session, portfolio_id: int = 1, rebuild: bool = False) 
             if t.symbol and t.side in {"Buy", "Sell"}
         }
     )
-    history = get_history_closes(
-        symbols, datetime.combine(start, datetime.min.time()), datetime.utcnow()
-    )
+    # Use stored CN/HK/US bar history. Sina get_history_closes has no HK/CN coverage.
+    history = load_history_closes(db, symbols, start, end)
 
     if persist:
         db.query(DailyNav).filter(DailyNav.portfolio_id == portfolio_id).delete()
@@ -961,7 +1103,8 @@ def build_nav_series(db: Session, portfolio_id: int = 1, rebuild: bool = False) 
                 px = pos.avg_price
             holdings_value += pos.quantity * _dec(px)
 
-        total_value = holdings_value + state.cash
+        book_cash = _book_cash(state)
+        total_value = holdings_value + book_cash
         cost_open = sum((p.cost_basis for p in state.positions.values() if p.quantity > 0), ZERO)
         unrealized = holdings_value - cost_open
         net_invested = state.net_invested()
@@ -979,7 +1122,7 @@ def build_nav_series(db: Session, portfolio_id: int = 1, rebuild: bool = False) 
             portfolio_id=portfolio_id,
             nav_date=day,
             total_value=total_value,
-            cash=state.cash,
+            cash=book_cash,
             holdings_value=holdings_value,
             realized_pnl=state.realized_pnl,
             total_pnl=total_pnl,
@@ -1002,18 +1145,40 @@ def build_nav_series(db: Session, portfolio_id: int = 1, rebuild: bool = False) 
     )
 
 
+def _pin_quote_day_pnl(rows: list[DailyNav], session_today: date, day_change: Decimal) -> None:
+    """Make the current HK/A-share session's calendar cell equal the quote day P/L."""
+    prior = None
+    target = None
+    for row in rows:
+        if row.nav_date < session_today:
+            prior = row
+        elif row.nav_date == session_today:
+            target = row
+            break
+    if prior is None or target is None:
+        return
+    target.total_pnl = _dec(prior.total_pnl) + day_change
+
+
 def _sync_live_today_nav(db: Session, rows: list[DailyNav], portfolio_id: int = 1) -> list[DailyNav]:
-    """Align the current US session NAV row with live holdings."""
+    """Align the current session NAV row with live holdings."""
     from app.services.market_scope import current_market
 
-    persist = current_market() == "us"
+    market = current_market()
+    persist = market == "us"
+    quote_day = market in {"hk", "cn"}
     summary = compute_summary(db, portfolio_id)
     live_investment_total = _live_investment_total(db, portfolio_id)
     live_value = _dec(summary["portfolio_value"])
     live_cash = _dec(summary["cash"])
     live_pnl = _dec(summary["total_pnl"])
     live_realized = _dec(summary["realized_pnl"])
-    session_today = us_equity_session_date()
+    session_today = book_session_date()
+
+    def _finish(synced: list[DailyNav]) -> list[DailyNav]:
+        if quote_day:
+            _pin_quote_day_pnl(synced, session_today, _dec(summary["day_change"]))
+        return synced
 
     if not rows:
         return rows
@@ -1031,7 +1196,7 @@ def _sync_live_today_nav(db: Session, rows: list[DailyNav], portfolio_id: int = 
             db.add(last)
             db.commit()
             db.refresh(last)
-        return rows
+        return _finish(rows)
 
     if last.nav_date < session_today:
         row = DailyNav(
@@ -1049,7 +1214,7 @@ def _sync_live_today_nav(db: Session, rows: list[DailyNav], portfolio_id: int = 
             db.add(row)
             db.commit()
             db.refresh(row)
-        return [*rows, row]
+        return _finish([*rows, row])
 
     return rows
 
@@ -1409,7 +1574,7 @@ def daily_pnl_calendar(
     year: int | None = None,
     month: int | None = None,
 ) -> dict:
-    today = us_equity_session_date()
+    today = book_session_date()
     granularity = granularity if granularity in {"day", "month", "quarter", "year"} else "day"
 
     rows = build_nav_series(db, portfolio_id=portfolio_id)
@@ -1803,7 +1968,7 @@ def daily_holdings(db: Session, session_day: date, portfolio_id: int = 1) -> dic
 
     quotes: dict[str, dict] = {}
     histories: dict[str, dict[str, Decimal]] = {}
-    today = us_equity_session_date()
+    today = book_session_date()
     if target_day == today:
         quotes = get_quotes(db, relevant)
     else:
@@ -1948,6 +2113,8 @@ def daily_movers(db: Session, portfolio_id: int = 1) -> dict:
     data = compute_holdings(db, portfolio_id, include_closed=False)
     scored = []
     for item in data["items"]:
+        if _is_bond(item):
+            continue
         pct = item.get("day_change_percent")
         amt = item.get("day_change")
         if pct is None and amt is None:
@@ -2056,7 +2223,10 @@ def period_performance(db: Session, portfolio_id: int = 1, range_key: str = "3M"
     closed_items = []
     cumulative_items = []
     symbols = set(start_state.positions) | set(end_state.positions)
+    bond_symbols = {symbol for symbol, row in end_rows.items() if _is_bond(row)}
     for symbol in symbols:
+        if symbol in bond_symbols:
+            continue
         start_pos = start_state.positions.get(symbol, PositionState())
         end_pos = end_state.positions.get(symbol, PositionState())
         row = end_rows.get(symbol) or {}

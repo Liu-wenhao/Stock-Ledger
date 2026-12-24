@@ -35,12 +35,13 @@ def market_of(symbol: str | None) -> str:
 
 
 def in_market(symbol: str | None, market: str | None = None) -> bool:
-    """Cash and deposits stay on the US book. Stock rows follow the exchange prefix."""
+    """Cash rows follow the currency ticker. Blank, CASH, and USD stay on the US book."""
     chosen = market or current_market()
-    kind = market_of(symbol)
-    if kind == "cash":
-        return chosen == "us"
-    return kind == chosen
+    _, ticker = split_symbol(symbol)
+    if not ticker or ticker in CASH_TICKERS:
+        book = {"CNY": "cn", "HKD": "hk"}.get(ticker or "", "us")
+        return book == chosen
+    return market_of(symbol) == chosen
 
 
 def apply_market(market: str | None):

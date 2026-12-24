@@ -17,7 +17,11 @@ from app.services.indicator_monitor import (
     _latest_price_label,
     _market_open,
     _monitored_symbols,
+    _notified_price,
+    _pack_notified,
+    _price_moved_enough,
     _ready_state,
+    _signal_state,
     _transition_labels,
     _valid_bar,
     cached_indicator_history,
@@ -48,6 +52,20 @@ class IndicatorMonitorTest(unittest.TestCase):
         title, content = indicator_monitor._signal_message("SSE:512890", "ETF", payload, ["买入信号"])
         self.assertEqual(title, "ETF 指标信号")
         self.assertIn("- 最新价：10.50（+5.00%）", content)
+
+    def test_signal_message_shows_avwap_and_vs_anchor(self):
+        payload = {
+            "points": [
+                {
+                    "close": 10.5,
+                    "day_change_percent": 5,
+                    "anchor_vwap": 10.2,
+                    "vs_anchor": 2.9,
+                }
+            ]
+        }
+        _title, content = indicator_monitor._signal_message("SSE:512890", "ETF", payload, ["买入信号"])
+        self.assertIn("- AVWAP：10.2（距锚：2.9%）", content)
 
     def test_payload_cache_round_trip(self):
         engine = create_engine("sqlite://")
@@ -126,6 +144,19 @@ class IndicatorMonitorTest(unittest.TestCase):
             ["触及自设止损 9.75"],
         )
 
+    def test_transition_labels_ignore_reserved_notified_price_key(self):
+        current = {"buy:ma": "买入/加仓信号：均线交叉"}
+        notified = {**current, "_notified_price": "10.000000"}
+        self.assertEqual(_transition_labels(current, notified), [])
+        self.assertEqual(_signal_state(notified), current)
+        self.assertEqual(_notified_price(notified), 10.0)
+
+    def test_price_moved_enough_requires_half_percent_from_last_notify(self):
+        self.assertFalse(_price_moved_enough(10.04, 10.0))
+        self.assertTrue(_price_moved_enough(10.05, 10.0))
+        self.assertTrue(_price_moved_enough(9.95, 10.0))
+        self.assertTrue(_price_moved_enough(10.0, None))
+
     def test_monitor_uses_position_scope_without_watchlist(self):
         db = MagicMock()
         eligible = ["NASDAQ:RKLB", "SSE:601012"]
@@ -157,7 +188,7 @@ class IndicatorNotificationTest(unittest.TestCase):
         self.engine = create_engine("sqlite://")
         Base.metadata.create_all(self.engine)
         self.sessions = sessionmaker(bind=self.engine)
-        self.symbol = "NASDAQ:RKLB"
+        self.symbol = "SSE:601012"
         self.buy_state = {"buy:ma": "买入/加仓信号：均线交叉"}
         self.point = {
             "date": "2026-11-19",
@@ -201,7 +232,16 @@ class IndicatorNotificationTest(unittest.TestCase):
     def _notified(self, symbol=None):
         with self.sessions() as db:
             row = db.get(IndicatorTrendCache, symbol or self.symbol)
-            return json.loads(row.notified_state_json) if row.notified_state_json is not None else None
+            if row is None or row.notified_state_json is None:
+                return None
+            return _signal_state(json.loads(row.notified_state_json))
+
+    def _notified_px(self, symbol=None):
+        with self.sessions() as db:
+            row = db.get(IndicatorTrendCache, symbol or self.symbol)
+            if row is None or row.notified_state_json is None:
+                return None
+            return _notified_price(json.loads(row.notified_state_json))
 
     def _prime(self):
         with (
@@ -211,41 +251,73 @@ class IndicatorNotificationTest(unittest.TestCase):
         ):
             self.assertEqual(indicator_monitor.prime_indicator_caches(), 1)
 
-    def test_unchanged_signals_are_not_resent_across_trading_days_and_price_changes(self):
+    def test_unchanged_signals_are_not_resent_across_trading_days_and_small_price_changes(self):
         self._refresh()
+        self.assertEqual(self._notified_px(), 10.0)
         self._refresh(date="2026-11-20", close=10.01, rsi=55, day_change_percent=1)
-        self._refresh(date="2026-11-23", close=10.02, rsi=56, day_change_percent=-2)
+        self._refresh(date="2026-11-23", close=10.04, rsi=56, day_change_percent=-2)
         self.send.assert_called_once()
         self.assertEqual(self._notified(), self.buy_state)
         with self.sessions() as db:
             self.assertEqual(db.get(IndicatorTrendCache, self.symbol).session_date, date(2026, 11, 23))
 
+    def test_half_percent_price_move_resends_with_same_content_shape(self):
+        self._refresh()
+        self.send.assert_called_once()
+        self._refresh(close=10.04)
+        self.send.assert_called_once()
+        self._refresh(close=10.05)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("买入/加仓信号：均线交叉", self.send.call_args.args[1])
+        self.assertIn("- 最新价：10.05", self.send.call_args.args[1])
+        self.assertEqual(self._notified_px(), 10.05)
+
+    def test_legacy_notified_state_without_price_is_seeded_not_treated_as_first_push(self):
+        self._save_notified(self.buy_state)
+        sells = [{"id": "rsi", "name": "RSI超买", "ready": True}]
+        self._refresh(close=10.01, sells=sells)
+        self.send.assert_not_called()
+        self.assertEqual(self._notified(), self.buy_state)
+        self.assertEqual(self._notified_px(), 10.01)
+        self._refresh(close=10.07, sells=sells)
+        self.send.assert_called_once()
+        self.assertIn("卖出信号：RSI超买", self.send.call_args.args[1])
+        self.assertEqual(self._notified_px(), 10.07)
+
     def test_identical_signals_are_deduplicated_per_symbol_not_globally(self):
-        symbols = [self.symbol, "SSE:601012", "HKEX:00005"]
+        symbols = [self.symbol, "SZSE:000001", "HKEX:00005"]
         for symbol in symbols:
             self._refresh(symbol)
         for symbol in symbols:
-            self._refresh(symbol, date="2026-11-20")
+            self._refresh(symbol, date="2026-11-20", close=10.01)
         self.assertEqual(self.send.call_count, len(symbols))
         for symbol in symbols:
             self.assertEqual(self._notified(symbol), self.buy_state)
 
-    def test_signal_changes_disappearances_and_reappearances_each_send_once(self):
+    def test_us_symbols_do_not_send_dingtalk_but_absorb_state(self):
+        us_symbol = "NASDAQ:RKLB"
+        self._refresh(us_symbol)
+        self._refresh(us_symbol, date="2026-11-20", close=10.05)
+        self.send.assert_not_called()
+        self.assertEqual(self._notified(us_symbol), self.buy_state)
+        self.assertEqual(self._notified_px(us_symbol), 10.05)
+
+    def test_same_price_signal_changes_wait_for_half_percent_move(self):
         self._refresh()
         sells = [{"id": "rsi", "name": "RSI超买", "ready": True}]
         self._refresh(sells=sells)
         self._refresh()
+        self.send.assert_called_once()
+        self._refresh(close=10.05, sells=sells)
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("卖出信号：RSI超买", self.send.call_args.args[1])
-        self._refresh(sells=[])
-        self._refresh()
+        self._refresh(close=10.05, sells=[])
+        self.assertEqual(self.send.call_count, 2)
+        self._refresh(close=10.11, sells=[])
         self.assertEqual(self.send.call_count, 3)
         self.assertIn("卖出规则由成立变为消失：RSI超买", self.send.call_args.args[1])
-        self._refresh(sells=sells)
-        self._refresh()
-        self.assertEqual(self.send.call_count, 4)
 
-    def test_changed_stop_threshold_is_a_changed_result(self):
+    def test_changed_stop_threshold_waits_for_half_percent_move(self):
         with self.sessions() as db:
             db.add(PositionStop(portfolio_id=1, symbol=self.symbol, stop_price=9.50))
             db.commit()
@@ -253,60 +325,70 @@ class IndicatorNotificationTest(unittest.TestCase):
         with self.sessions() as db:
             db.query(PositionStop).one().stop_price = 9.75
             db.commit()
-        self._refresh()
-        self._refresh()
+        self._refresh(close=9)
+        self.send.assert_called_once()
+        self._refresh(close=9.05)
         self.assertEqual(self.send.call_count, 2)
         self.assertIn("触及自设止损 9.75", self.send.call_args.args[1])
 
     def test_failed_delivery_is_retried_without_advancing_the_last_successful_result(self):
-        self._save_notified(self.buy_state)
+        self._save_notified(_pack_notified(self.buy_state, 10.0))
         self.point["sells"] = [{"id": "rsi", "name": "RSI超买", "ready": True}]
         self.send.side_effect = [False, True]
-        self._refresh()
+        self._refresh(close=10.05)
         self.assertEqual(self._notified(), self.buy_state)
-        self._refresh()
-        self._refresh()
+        self.assertEqual(self._notified_px(), 10.0)
+        self._refresh(close=10.05)
+        self._refresh(close=10.05)
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self._notified(), {**self.buy_state, "sell:rsi": "卖出信号：RSI超买"})
+        self.assertEqual(self._notified_px(), 10.05)
 
-    def test_failed_disappearance_does_not_resend_the_previous_successful_result(self):
+    def test_failed_disappearance_keeps_baseline_until_retry_succeeds(self):
         self.point["strategies"] = []
         self._refresh(signal="squeeze")
         volume_state = {"volume:squeeze": "量能信号：缩量推升"}
         self.assertEqual(self._notified(), volume_state)
         self.send.return_value = False
-        self._refresh(signal=None)
+        self._refresh(signal=None, close=10.05)
         self.assertEqual(self._notified(), volume_state)
+        self.assertEqual(self._notified_px(), 10.0)
         self.assertEqual(self.send.call_count, 2)
         self.send.return_value = True
-        self._refresh(signal="squeeze")
-        self.assertEqual(self.send.call_count, 2)
+        self._refresh(signal=None, close=10.05)
+        self.assertEqual(self.send.call_count, 3)
+        self.assertEqual(self._notified(), {})
+        self.assertEqual(self._notified_px(), 10.05)
+        # Same price, signal returns: wait for another 0.5% move.
+        self._refresh(signal="squeeze", close=10.05)
+        self.assertEqual(self.send.call_count, 3)
 
-    def test_volume_and_volatility_result_changes_are_each_reported_once(self):
+    def test_volume_and_volatility_result_changes_wait_for_half_percent_move(self):
         self.point["strategies"] = []
         self._refresh(signal="squeeze", vol_squeeze=True, stop_candle="锤子线")
         self._refresh()
         self.send.assert_called_once()
         self._refresh(signal=None, vol_squeeze=False, stop_candle=None)
-        self._refresh()
+        self.send.assert_called_once()
+        self._refresh(signal=None, vol_squeeze=False, stop_candle=None, close=10.05)
         self.assertEqual(self.send.call_count, 2)
         self.assertEqual(self._notified(), {})
         self.assertIn("信号已消失：量能信号：缩量推升", self.send.call_args.args[1])
         self.assertIn("信号已消失：止损K线：锤子线", self.send.call_args.args[1])
         self.assertIn("信号已消失：波动率信号", self.send.call_args.args[1])
-        self._refresh(signal="squeeze", vol_squeeze=True, stop_candle="锤子线")
-        self._refresh()
+        self._refresh(signal="squeeze", vol_squeeze=True, stop_candle="锤子线", close=10.11)
         self.assertEqual(self.send.call_count, 3)
 
     def test_disabling_notifications_preserves_the_last_successful_result(self):
-        self._save_notified(self.buy_state)
+        self._save_notified(_pack_notified(self.buy_state, 10.0))
         self.configured.return_value = False
-        self._refresh(sells=[{"id": "rsi", "name": "RSI超买", "ready": True}])
+        self._refresh(close=10.05, sells=[{"id": "rsi", "name": "RSI超买", "ready": True}])
         self.send.assert_not_called()
         self.assertEqual(self._notified(), self.buy_state)
+        self.assertEqual(self._notified_px(), 10.0)
         self.configured.return_value = True
-        self._refresh()
-        self._refresh()
+        self._refresh(close=10.05)
+        self._refresh(close=10.05)
         self.send.assert_called_once()
 
     def test_first_live_signal_is_not_marked_delivered_while_notifications_are_disabled(self):
@@ -325,26 +407,26 @@ class IndicatorNotificationTest(unittest.TestCase):
         self.assertEqual(self._notified(), self.buy_state)
 
     def _record_other_delivery(self):
-        self._save_notified(self.buy_state)
+        self._save_notified(_pack_notified(self.buy_state, 10.0))
         return True
 
     def test_cache_priming_preserves_last_delivery_and_does_not_repeat_it_at_open(self):
         volume_state = {"volume:squeeze": "量能信号：缩量推升"}
-        self._save_notified(volume_state)
+        self._save_notified(_pack_notified(volume_state, 10.0))
         self._prime()
         self.send.assert_not_called()
         self.assertEqual(self._notified(), volume_state)
-        self._refresh(strategies=[], signal="squeeze", date="2026-11-20")
+        self._refresh(strategies=[], signal="squeeze", date="2026-11-20", close=10.01)
         self.send.assert_not_called()
 
     def test_cache_priming_does_not_hide_a_changed_live_result(self):
-        self._save_notified(self.buy_state)
+        self._save_notified(_pack_notified(self.buy_state, 10.0))
         self.point["sells"] = [{"id": "rsi", "name": "RSI超买", "ready": True}]
         self._prime()
         self.send.assert_not_called()
         self.assertEqual(self._notified(), self.buy_state)
-        self._refresh()
-        self._refresh()
+        self._refresh(close=10.05)
+        self._refresh(close=10.05)
         self.send.assert_called_once()
 
     def test_cache_priming_does_not_mark_an_unsent_result_as_delivered(self):

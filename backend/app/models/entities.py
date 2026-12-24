@@ -67,6 +67,8 @@ class SymbolMeta(Base):
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     exchange: Mapped[str | None] = mapped_column(String(64), nullable=True)
     currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # stock unless the user marks the name as a bond fund or bond ETF.
+    asset_class: Mapped[str] = mapped_column(String(16), nullable=False, default="stock", server_default="stock")
     logo_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -402,3 +404,19 @@ class DailyNav(Base):
     total_pnl: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False, default=0)
     net_invested: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False, default=0)
     investment_total: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False, default=0)
+
+
+class DailyReport(Base):
+    """One cross-market holdings report for a Shanghai morning."""
+
+    __tablename__ = "daily_report"
+    __table_args__ = (UniqueConstraint("report_date", name="uq_daily_report_date"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    report_date: Mapped[date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    snapshot_json: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    markdown: Mapped[str | None] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql"), nullable=True)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

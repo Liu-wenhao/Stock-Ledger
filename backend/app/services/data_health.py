@@ -221,7 +221,7 @@ def notify_pending() -> None:
     with SessionLocal() as db:
         rows = db.query(DataCollectionIssue).order_by(DataCollectionIssue.updated_at.asc()).all()
         for status in ("active", "recovered"):
-            pending = [row for row in rows if row.status == status and row.notified_signature != _signature(row) and (
+            pending = [row for row in rows if row.market != "us" and row.status == status and row.notified_signature != _signature(row) and (
                 row.failure_count >= threshold if status == "active" else row.notified_status == "active" and row.notified_episode == row.episode
             )][:20]
             if not pending:

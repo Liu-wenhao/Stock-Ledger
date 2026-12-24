@@ -10,6 +10,11 @@ EXCHANGE_SUFFIX = {
     "TSE": ".T",
 }
 
+# Ledger names that are not listed tickers. Quotes and daily bars use the listed symbol.
+TICKER_ALIASES = {
+    "GOOGLE": "GOOGL",
+}
+
 
 def split_symbol(symbol: str | None) -> tuple[str | None, str | None]:
     if not symbol:
@@ -23,9 +28,18 @@ def split_symbol(symbol: str | None) -> tuple[str | None, str | None]:
     return None, s
 
 
+def listed_ticker(symbol: str | None) -> str | None:
+    """Ticker used by quote and bar providers. Blank cash symbols stay empty."""
+    _, ticker = split_symbol(symbol)
+    if not ticker or ticker in {"CASH", "USD"}:
+        return None
+    return TICKER_ALIASES.get(ticker, ticker)
+
+
 def to_market_symbol(symbol: str | None) -> str | None:
     exchange, ticker = split_symbol(symbol)
-    if not ticker or ticker in {"CASH", "USD"}:
+    ticker = listed_ticker(symbol)
+    if not ticker:
         return None
     if exchange and exchange in EXCHANGE_SUFFIX:
         # HK tickers often need numeric padding; leave as-is for now

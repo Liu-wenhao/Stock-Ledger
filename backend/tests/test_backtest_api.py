@@ -61,11 +61,11 @@ class BacktestApiTest(unittest.TestCase):
         self.assertEqual(report["cost"]["total_fees"], 4)
         self.assertIsNone(report["return_pct"])
 
-    def test_default_api_execution_is_next_open(self):
+    def test_default_api_execution_is_current_close(self):
         with patch.object(portfolio, "run_book_backtest", return_value={"market": "us"}) as replay:
             response = self.client.get("/api/analysis/backtest")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(replay.call_args.kwargs["options"].execution, "next_open")
+        self.assertEqual(replay.call_args.kwargs["options"].execution, "current_close")
 
     def test_invalid_normal_controls_are_rejected_before_data_access(self):
         with patch.object(portfolio, "run_book_backtest") as replay:
@@ -134,6 +134,66 @@ class BacktestApiTest(unittest.TestCase):
                 response = self.client.get(endpoint)
                 self.assertEqual(response.status_code, 422)
                 self.assertEqual(response.json()["detail"], "不能使用未完成日线")
+
+    def test_backtest_symbols_endpoint_lists_held_before_closed(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from app.models.entities import Portfolio, SymbolMeta, Trade
+
+        p = Portfolio(id=1, name="default")
+        self.db.add(p)
+        self.db.add_all([
+            SymbolMeta(symbol="NVDA", yahoo_symbol="NVDA", name="NVIDIA"),
+            SymbolMeta(symbol="AAPL", yahoo_symbol="AAPL", name="Apple"),
+            SymbolMeta(symbol="SSE:600519", yahoo_symbol="600519.SS", name="贵州茅台"),
+            Trade(portfolio_id=1, symbol="NVDA", side="Buy", qty=Decimal("10"), fill_price=Decimal("100"), closing_time=datetime(2026, 1, 2)),
+            Trade(portfolio_id=1, symbol="AAPL", side="Buy", qty=Decimal("10"), fill_price=Decimal("200"), closing_time=datetime(2026, 1, 2)),
+            Trade(portfolio_id=1, symbol="AAPL", side="Sell", qty=Decimal("10"), fill_price=Decimal("210"), closing_time=datetime(2026, 1, 5)),
+            Trade(portfolio_id=1, symbol="SSE:600519", side="Buy", qty=Decimal("100"), fill_price=Decimal("1500"), closing_time=datetime(2026, 1, 2)),
+        ])
+        self.db.commit()
+
+        res = self.client.get("/api/analysis/backtest/symbols", params={"market": "us"})
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["market"], "us")
+        self.assertEqual(body["items"], [
+            {"symbol": "NVDA", "name": "NVIDIA", "held": True},
+            {"symbol": "AAPL", "name": "Apple", "held": False},
+        ])
+
+    def test_symbols_param_forwarded_and_blank_rejected(self):
+        with patch.object(portfolio, "run_book_backtest", return_value={"market": "us"}) as replay:
+            ok = self.client.get("/api/analysis/backtest", params={"symbols": " nvda, aapl, NVDA "})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(replay.call_args.kwargs["symbols"], ["NVDA", "AAPL"])
+            bad = self.client.get("/api/analysis/backtest", params={"symbols": " , "})
+            self.assertEqual(bad.status_code, 422)
+
+        with patch.object(portfolio, "run_rolling_validation", return_value={
+            "market": "us", "currency": "USD", "data_version": "v1",
+            "settings": {"train_sessions": 252, "test_sessions": 63, "holdout_sessions": 63, "min_closed_cycles": 20, "risk_free_rate_pct": 0},
+            "folds": [], "holdout": None, "summary": {"status": "insufficient", "total_folds": 0, "reasons": []},
+        }) as rolling:
+            ok = self.client.get("/api/analysis/backtest/validation", params={"symbols": "nvda"})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(rolling.call_args.kwargs["symbols"], ["NVDA"])
+            bad = self.client.get("/api/analysis/backtest/validation", params={"symbols": ""})
+            self.assertEqual(bad.status_code, 422)
+
+    def test_resolve_symbols_rejects_out_of_scope_symbol(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from app.models.entities import Portfolio, Trade
+        from app.services.ak_backtest import _resolve_symbols
+
+        self.db.add(Portfolio(id=1, name="default"))
+        self.db.add(Trade(portfolio_id=1, symbol="NVDA", side="Buy", qty=Decimal("10"), fill_price=Decimal("100"), closing_time=datetime(2026, 1, 2)))
+        self.db.commit()
+
+        self.assertEqual(_resolve_symbols(self.db, "us", ["nvda"]), ("NVDA",))
+        with self.assertRaises(ValueError):
+            _resolve_symbols(self.db, "us", ["TSLA"])
 
 
 if __name__ == "__main__":

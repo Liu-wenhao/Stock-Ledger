@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -50,16 +50,26 @@ class BarArchiveTest(unittest.TestCase):
 
     def test_held_and_closed_legacy_symbols_are_archived_without_live_bars_or_alerts(self):
         trade_count = self.db.query(Trade).count()
+        market_refresh = Mock(return_value=2)
+
+        def market_stored(_db, _market, _symbol, through):
+            return None if market_refresh.call_count == 0 else through
+
         with (
             patch.object(bar_archive, "completed_session", return_value=self.day),
             patch("app.services.data_sources.fetch_daily_bars", return_value=self.history) as fetch,
+            patch("app.services.market_bars.refresh_symbols", market_refresh),
+            patch.object(bar_archive, "_market_stored_through", side_effect=market_stored),
             patch("app.services.bars.chart_session_bar") as live,
             patch("app.services.dingtalk.send_markdown") as notify,
         ):
-            self.assertEqual(bar_archive.archive_completed_position_bars(), 4)
+            self.assertEqual(bar_archive.archive_completed_position_bars(), 6)
             self.assertEqual(bar_archive.archive_completed_position_bars(), 0)
         self.assertEqual({call.args[0] for call in fetch.call_args_list}, {"NYSE:SSG", "NASDAQ:QQQ", "SZSE:159934", "HKEX:00005"})
         self.assertEqual(fetch.call_count, 4)
+        self.assertEqual(market_refresh.call_count, 2)
+        markets = {call.args[1] for call in market_refresh.call_args_list}
+        self.assertEqual(markets, {"us", "cn"})
         self.db.expire_all()
         rows = self.db.query(DailyBar).all()
         self.assertEqual(len(rows), 8)
@@ -131,7 +141,8 @@ class BarArchiveTest(unittest.TestCase):
             bar_archive._retry_at[("NYSE:SSG", self.day)] = 200
             self.assertFalse(bar_archive.request_bar_archive("NYSE:SSG", self.day))
             self.assertFalse(bar_archive._wake.is_set())
-            self.assertFalse(bar_archive.request_bar_archive("NASDAQ:INTC", self.day))
+            self.assertTrue(bar_archive.request_bar_archive("NASDAQ:INTC", self.day))
+            self.assertTrue(bar_archive._wake.is_set())
         provider.assert_not_called()
 
     def test_reading_partial_history_requests_archive_but_keeps_stored_bars(self):

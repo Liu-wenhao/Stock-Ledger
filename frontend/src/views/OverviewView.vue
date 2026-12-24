@@ -22,45 +22,29 @@ const periodPerformance = ref(null)
 
 const CHART_SERIES = [
   {
-    valueKey: 'total_value',
-    pctKey: 'return_percent',
-    labelValue: '组合',
-    labelPct: '组合',
-    color: '#2962ff',
-    z: 3,
-    area: true,
-    markLine: true,
-    endLabel: true,
-  },
-  {
     valueKey: 'holdings_value',
+    shareKey: 'holdings_share',
     pctKey: 'holdings_percent',
     labelValue: '投资',
     labelPct: '投资',
     color: '#f59e0b',
     z: 2,
-    area: false,
-    markLine: false,
+    area: true,
+    areaColor: [
+      { offset: 0, color: 'rgba(245,158,11,0.22)' },
+      { offset: 1, color: 'rgba(245,158,11,0.02)' },
+    ],
+    markLine: true,
     endLabel: true,
   },
   {
     valueKey: 'cash',
-    pctKey: 'cash_percent',
+    shareKey: 'cash_share',
     labelValue: '现金',
-    labelPct: '现金',
     color: '#26a69a',
     z: 1,
     area: false,
     markLine: false,
-    endLabel: true,
-  },
-  {
-    valueKey: 'period_pnl',
-    labelValue: '盈亏金额',
-    color: '#ef5350',
-    z: 2,
-    area: false,
-    zeroLine: true,
     endLabel: true,
   },
 ]
@@ -205,11 +189,17 @@ function rangeChipClass(r) {
 }
 
 function enrichChartPoints(points) {
-  const startPnl = points.length ? toNumber(points[0].total_pnl) : 0
-  return points.map((p) => ({
-    ...p,
-    period_pnl: toNumber(p.total_pnl) - startPnl,
-  }))
+  return points.map((p) => {
+    const total = toNumber(p.total_value)
+    const holdings = toNumber(p.holdings_value)
+    const cash = toNumber(p.cash)
+    const base = Math.abs(total) > 0 ? Math.abs(total) : Math.abs(holdings) + Math.abs(cash)
+    return {
+      ...p,
+      holdings_share: base > 0 ? (holdings / base) * 100 : 0,
+      cash_share: base > 0 ? (cash / base) * 100 : 0,
+    }
+  })
 }
 
 function activeChartSeries(isPct) {
@@ -218,10 +208,9 @@ function activeChartSeries(isPct) {
 }
 
 function buildChartSeries(points, isPct, compact) {
-  const enriched = enrichChartPoints(points)
   return activeChartSeries(isPct).map((cfg) => {
     const dataKey = isPct ? cfg.pctKey : cfg.valueKey
-    const data = enriched.map((p) => toNumber(p[dataKey]))
+    const data = points.map((p) => toNumber(p[dataKey]))
     const lastValue = data.length ? data[data.length - 1] : null
     const name = isPct ? `${cfg.labelPct}收益率` : cfg.labelValue
     return {
@@ -233,15 +222,21 @@ function buildChartSeries(points, isPct, compact) {
       z: cfg.z,
       areaStyle: cfg.area
         ? {
-            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: 'rgba(41,98,255,0.22)' },
-              { offset: 1, color: 'rgba(41,98,255,0.02)' },
-            ]),
+            color: new echarts.graphic.LinearGradient(
+              0,
+              0,
+              0,
+              1,
+              cfg.areaColor || [
+                { offset: 0, color: 'rgba(245,158,11,0.22)' },
+                { offset: 1, color: 'rgba(245,158,11,0.02)' },
+              ],
+            ),
           }
         : undefined,
       lineStyle: { color: cfg.color, width: 2 },
       itemStyle: { color: cfg.color },
-      markLine: (isPct && cfg.markLine) || (!isPct && cfg.zeroLine) ? zeroMarkLine : undefined,
+      markLine: isPct && cfg.markLine ? zeroMarkLine : undefined,
       endLabel:
         lastValue == null || compact || !cfg.endLabel
           ? undefined
@@ -265,9 +260,10 @@ function renderChart() {
   if (!chart) chart = echarts.init(chartRef.value)
 
   const compact = window.innerWidth <= 560
-  const points = nav.value.points || []
+  const points = enrichChartPoints(nav.value.points || [])
   const isPct = mode.value === 'percent'
   const dates = points.map((p) => p.date)
+  const seriesByName = Object.fromEntries(CHART_SERIES.map((cfg) => [cfg.labelValue, cfg]))
 
   chart.setOption(
     {
@@ -278,7 +274,30 @@ function renderChart() {
         backgroundColor: '#fff',
         borderColor: '#e0e3eb',
         textStyle: { color: '#131722', fontSize: 12 },
-        valueFormatter: (v) => (isPct ? formatPct(v) : moneyAxisFormatter(v)),
+        formatter: (params) => {
+          if (isPct) {
+            return params
+              .map((item) => `${item.marker}${item.seriesName} ${formatPct(item.value)}`)
+              .join('<br/>')
+          }
+          const index = params[0]?.dataIndex ?? 0
+          const point = points[index] || {}
+          const title = formatDateLabel(point.date) || point.date || ''
+          const rows = params
+            .map((item) => {
+              const cfg = seriesByName[item.seriesName]
+              const share = cfg?.shareKey != null ? toNumber(point[cfg.shareKey]) : null
+              const shareText = share == null ? '' : `${toNumber(share).toFixed(1)}%`
+              const amountText = moneyAxisFormatter(item.value)
+              return `<tr>
+                <td style="padding:2px 10px 2px 0;white-space:nowrap">${item.marker}${item.seriesName}</td>
+                <td style="padding:2px 0;text-align:right;font-variant-numeric:tabular-nums;color:#787b86;white-space:nowrap">${shareText}</td>
+                <td style="padding:2px 0 2px 12px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap">${amountText}</td>
+              </tr>`
+            })
+            .join('')
+          return `<div style="margin-bottom:4px">${title}</div><table style="border-collapse:collapse;width:100%"><tbody>${rows}</tbody></table>`
+        },
       },
       xAxis: {
         type: 'category',

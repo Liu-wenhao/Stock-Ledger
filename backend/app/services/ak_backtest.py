@@ -118,7 +118,7 @@ def _build_strategy_class():
     class BookStrategy(Strategy):
         # 反转规则算单笔风险用的总本金；没给时退回这只自己的现金。
         risk_base = 0.0
-        signal_execution = "next_open"
+        signal_execution = "current_close"
 
         def __init__(self):
             super().__init__()
@@ -483,7 +483,7 @@ def _build_hold_class():
     from akquant.backtest.fill_mode import CurrentClose, NextOpen
 
     class HoldStrategy(Strategy):
-        signal_execution = "next_open"
+        signal_execution = "current_close"
 
         def __init__(self):
             super().__init__()
@@ -654,6 +654,38 @@ def advice_marks(
 
 def _symbols(db: Session, market: str) -> list[str]:
     return position_symbols(db, get_settings().default_portfolio_id, market)
+
+
+def list_backtest_symbols(db: Session, market: str) -> list[dict]:
+    """Held and closed symbols eligible for backtest/validation in this market."""
+    portfolio_id = get_settings().default_portfolio_id
+    held = set(position_symbols(db, portfolio_id, market, include_closed=False))
+    all_symbols = position_symbols(db, portfolio_id, market, include_closed=True)
+    names = {
+        row.symbol: row.name or ""
+        for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(all_symbols)).all()
+    } if all_symbols else {}
+    ordered = sorted(all_symbols, key=lambda symbol: (0 if symbol in held else 1, symbol))
+    return [
+        {"symbol": symbol, "name": names.get(symbol, ""), "held": symbol in held}
+        for symbol in ordered
+    ]
+
+
+def _resolve_symbols(
+    db: Session, market: str, symbols: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
+    allowed = _symbols(db, market)
+    if symbols is None:
+        return tuple(allowed)
+    cleaned = list(dict.fromkeys(str(item).strip().upper() for item in symbols if str(item).strip()))
+    if not cleaned:
+        raise ValueError("请至少选择一只回测标的")
+    allowed_set = set(allowed)
+    unknown = [item for item in cleaned if item not in allowed_set]
+    if unknown:
+        raise ValueError("所选标的须在当前市场的持仓或已清仓范围内")
+    return tuple(sorted(cleaned))
 
 
 def _frame(symbol: str, bars: list[dict]) -> pd.DataFrame:
@@ -839,7 +871,7 @@ def _stakes(sleeves: list[str], total: float = CASH) -> list[float]:
 
 def freeze_backtest_data(
     db: Session, market: str, start: date | None = None, end: date | None = None,
-    *, include_index: bool = True,
+    *, include_index: bool = True, symbols: list[str] | tuple[str, ...] | None = None,
 ) -> BacktestSnapshot:
     from app.services import market_bars
     from app.services.review import sleeve_choices, sleeve_of
@@ -855,7 +887,7 @@ def freeze_backtest_data(
     through = min(completed, end) if end else completed
     if start and start > through:
         raise ValueError("所选开始日期晚于最近已收盘交易日")
-    symbols = tuple(_symbols(db, market))
+    symbols = _resolve_symbols(db, market, symbols)
     names = {
         row.symbol: row.name for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(symbols)).all()
     } if symbols else {}
@@ -1107,7 +1139,7 @@ def _primary_rule(tag: str) -> str:
 
 
 def _cycle_rows(
-    result, frame: pd.DataFrame, *, execution: str = "next_open", fills: list[dict] | None = None
+    result, frame: pd.DataFrame, *, execution: str = "current_close", fills: list[dict] | None = None
 ) -> list[dict]:
     """One row per flat-to-flat round, with its risk (1R), result in R, and how far price went
     against and for it while held. Excursions are measured from the first entry price, so adding
@@ -1436,7 +1468,7 @@ def _signal_rules(bars: list[dict], signal: str, symbol: str) -> list[dict]:
 
 
 def _trade_rows(
-    symbol: str, result, bars: list[dict], mood: dict, *, execution: str = "next_open", fills: list[dict] | None = None
+    symbol: str, result, bars: list[dict], mood: dict, *, execution: str = "current_close", fills: list[dict] | None = None
 ) -> list[dict]:
     frame = getattr(result, "trades_df", None)
     if frame is None or getattr(frame, "empty", True):
@@ -1485,11 +1517,14 @@ def run_book_backtest(
     db: Session, market: str, start: date | None = None, end: date | None = None,
     *, options: BacktestOptions | None = None, snapshot: BacktestSnapshot | None = None,
     use_cache: bool = True, include_index: bool = True,
+    symbols: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     from app.services.review import SLEEVE_LABEL, SLEEVE_PCT
 
     options = options or BacktestOptions()
-    snapshot = snapshot or freeze_backtest_data(db, market, start, end, include_index=include_index)
+    snapshot = snapshot or freeze_backtest_data(
+        db, market, start, end, include_index=include_index, symbols=symbols,
+    )
     if market != snapshot.market:
         raise ValueError("冻结数据与回测市场不一致")
     start = start or snapshot.start
@@ -1664,7 +1699,7 @@ def run_book_backtest(
         "note": (
             f"{span}。仅回测持仓与已清仓标的，不加入观察名单。普通股票日线直接读取全市场数据库，ETF 沿用原日线数据源。总资金 {total:,.0f}。{split}；剩下 {idle:,.0f} 留作现金不动"
             + (f"，{len(items) - len(ran)} 只未跑成，组合指标不作完整收益展示" if items and len(ran) < len(items) else "")
-            + ("。收盘生成信号，下一根已收盘日线的开盘价撮合，不保证成交" if options.execution == "next_open" else "。旧口径对照：收盘生成信号、当天收盘撮合，可能过于乐观")
+            + ("。默认收盘生成信号、当天收盘撮合，可能偏乐观，不保证可复现实盘成交" if options.execution == "current_close" else "。对照口径：收盘生成信号，下一根已收盘日线的开盘价撮合，不保证成交")
             + f"。预热 {WARMUP_BARS} 根不交易、不计入所选评价期；ATR 锁定信号日，止损锚定真实首笔成交价。四条规则和优先顺序固定，清仓成交后暂停5个交易日。无风险年化参考 {options.risk_free_rate_pct:g}%（用户设定同币种口径，不是自动读取美债）。股票池与资金分配在运行时冻结，各标的资金独立，不共用闲置资金。日线时间戳不是分钟成交时间；未单独建立分红/拆股流水，不能保证ETF含息总回报。税费采用当前统一假设，并非历史逐日税率。港股费用及整手单位仍沿用原有假设，需另行校准。结果不进累计盈亏。"
         ),
         "end_value": end_value,

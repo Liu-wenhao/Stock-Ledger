@@ -39,7 +39,7 @@ class ValidationSettings:
         ):
             if not isinstance(value, int) or not minimum <= value <= maximum:
                 raise ValueError(f"{label}必须在 {minimum} 至 {maximum} 之间")
-        BacktestOptions(risk_free_rate_pct=self.risk_free_rate_pct)
+        BacktestOptions(execution="next_open", risk_free_rate_pct=self.risk_free_rate_pct)
 
 
 def split_windows(days: list[str], settings: ValidationSettings) -> tuple[list[dict], dict | None, list[str]]:
@@ -145,9 +145,10 @@ def assessment(folds: list[dict], holdout: dict | None, coverage: list[dict], se
 def run_rolling_validation(
     db: Session, market: str, start: date | None = None, end: date | None = None,
     *, settings: ValidationSettings | None = None,
+    symbols: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     settings = settings or ValidationSettings()
-    snapshot = freeze_backtest_data(db, market, start, end, include_index=False)
+    snapshot = freeze_backtest_data(db, market, start, end, include_index=False, symbols=symbols)
     coverage = [coverage_row(snapshot, symbol, snapshot.start, snapshot.end) for symbol in snapshot.symbols]
     days = session_days(market, snapshot.start, snapshot.end) if snapshot.start else []
     windows, holdout_window, warnings = split_windows(days, settings)
@@ -161,7 +162,11 @@ def run_rolling_validation(
         raise ValueError(f"预计需要 {estimated} 次撮合，超过 {MAX_ENGINE_RUNS} 次单次研究上限；请缩短区间或增加每折验证交易日，未裁剪股票池")
 
     def evaluate(first: str, last: str, multiplier: float = 1.0) -> dict:
-        options = BacktestOptions(risk_free_rate_pct=settings.risk_free_rate_pct, slippage_multiplier=multiplier)
+        options = BacktestOptions(
+            execution="next_open",
+            risk_free_rate_pct=settings.risk_free_rate_pct,
+            slippage_multiplier=multiplier,
+        )
         payload = run_book_backtest(
             db, market, date.fromisoformat(first), date.fromisoformat(last),
             options=options, snapshot=snapshot, use_cache=False, include_index=False,

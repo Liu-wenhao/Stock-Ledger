@@ -16,7 +16,7 @@ MARKET_TIMEZONES = {"us": "America/New_York", "cn": "Asia/Shanghai", "hk": "Asia
 
 @dataclass(frozen=True)
 class BacktestOptions:
-    execution: str = "next_open"
+    execution: str = "current_close"
     risk_free_rate_pct: float = 0.0
     slippage_multiplier: float = 1.0
 

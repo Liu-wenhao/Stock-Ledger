@@ -501,26 +501,58 @@ def _previous_weekday(day: date) -> date:
     return day
 
 
+# A-share snapshots, Shanghai clock. The last one is the day's close.
+_CN_ARMS_SLOTS = (
+    (10 * 60, "1000"),
+    (11 * 60 + 40, "1140"),
+    (14 * 60 + 30, "1430"),
+    (15 * 60 + 30, "1530"),
+)
+_SNAPSHOT_PHASES = frozenset({"1000", "1140", "1430", "2330"})
+_PHASE_RANK = {"1000": 10, "1140": 20, "am": 20, "1430": 30, "2330": 15, "1530": 40, "pm": 50}
+
+
+def _closes_session(market: str, phase: str) -> bool:
+    """The reading that represents the finished cash session for that day."""
+    if market == "cn":
+        return phase in {"pm", "1530"}
+    return phase == "pm"
+
+
+def _cn_arms_due(local: datetime) -> tuple[date, str]:
+    minutes = local.hour * 60 + local.minute
+    if local.weekday() < 5:
+        reached = [phase for minute, phase in _CN_ARMS_SLOTS if minutes >= minute]
+        if reached:
+            return local.date(), reached[-1]
+    day = local.date() if local.weekday() >= 5 else _previous_weekday(local.date())
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day, "1530"
+
+
+def _us_2330_due(now: datetime | None) -> tuple[date, str] | None:
+    """One extra US snapshot at 23:30 Shanghai, through 00:29."""
+    local = _shanghai_now(now)
+    minutes = local.hour * 60 + local.minute
+    if minutes >= 23 * 60 + 30 and local.weekday() < 5:
+        return local.date(), "2330"
+    if minutes < 30:
+        day = local.date() - timedelta(days=1)
+        if day.weekday() < 5:
+            return day, "2330"
+    return None
+
+
 def arms_due(market: str, now: datetime | None = None) -> tuple[date, str] | None:
-    """Checkpoint whose quotes are a finished session. None while that session is still printing."""
+    """Checkpoint to store. None while a US session is printing and 23:30 has not arrived."""
     if market == "hk":
         return None
     if market == "cn":
-        local = _shanghai_now(now)
-        minutes = local.hour * 60 + local.minute
-        if local.weekday() < 5 and 11 * 60 + 30 <= minutes < 13 * 60:
-            return local.date(), "am"
-        if local.weekday() < 5 and 9 * 60 + 30 <= minutes < 15 * 60:
-            return None
-        if local.weekday() < 5 and minutes >= 15 * 60:
-            return local.date(), "pm"
-        day = local.date()
-        if local.weekday() < 5:
-            day = _previous_weekday(day)
-        else:
-            while day.weekday() >= 5:
-                day -= timedelta(days=1)
-        return day, "pm"
+        return _cn_arms_due(_shanghai_now(now))
+    extra = _us_2330_due(now)
+    if extra:
+        return extra
     local = _new_york_now(now)
     minutes = local.hour * 60 + local.minute
     if local.weekday() < 5 and 9 * 60 + 30 <= minutes < 17 * 60 + 30:
@@ -537,9 +569,15 @@ def arms_due(market: str, now: datetime | None = None) -> tuple[date, str] | Non
 
 
 def _arms_caption(phase: str) -> str:
-    if phase == "am":
-        return "按上午收盘计算。"
-    return "按收盘计算。"
+    labels = {
+        "1000": "10:00 快照。",
+        "1140": "11:40 快照。",
+        "1430": "14:30 快照。",
+        "1530": "15:30 快照。",
+        "2330": "23:30 快照。",
+        "am": "按上午收盘计算。",
+    }
+    return labels.get(phase, "按收盘计算。")
 
 
 def _reading_dict(row) -> dict:
@@ -603,7 +641,7 @@ def _remember_breadth_day(db, market: str, day: date, fresh: dict, *, phase: str
             )
         )
         return
-    if phase != "pm":
+    if not _closes_session(market, phase):
         if (
             row.above_ma20 is None
             and fresh.get("above_ma20") is not None
@@ -646,7 +684,13 @@ def _sync_breadth_days_from_arms(db, market: str) -> None:
     for row in readings:
         key = (row.bar_date, row.book or "legacy")
         prior = best.get(key)
-        if prior is None or row.phase == "pm":
+        if prior is None or (
+            _closes_session(market, row.phase)
+            and (
+                not _closes_session(market, prior.phase)
+                or _PHASE_RANK.get(row.phase, 0) >= _PHASE_RANK.get(prior.phase, 0)
+            )
+        ):
             best[key] = row
     changed = False
     for (day, book), row in best.items():
@@ -708,6 +752,10 @@ def _save_arms_reading(db, market: str, day: date, phase: str, fresh: dict):
 
 
 _MA_COVERAGE = 0.9
+# Live-list / store-tip floors before % Above MA20 is attempted. Tests may lower these.
+_MA_LIST_FLOOR = {"cn": 1000, "us": 8000}
+_MA_BOOK_FLOOR = 50
+_MA_NARROW_FLOOR = 30
 _CN_LIST = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048"
 _LISTS = {
     "cn": _CN_LIST,
@@ -1010,8 +1058,8 @@ def _cn_sina_prices() -> list[dict]:
     return prices
 
 
-def _us_anchor_sum(code: str, venue: int, through: date) -> float | None:
-    """Sum of the 19 completed US closes on or before `through`. Raw prices, same list as the quote."""
+def _us_eastmoney_klines(code: str, venue: int, through: date) -> list[tuple[str, float]]:
+    """Daily closes on or before `through` from Eastmoney (raw, same list as the quote)."""
     try:
         text = _request_text(
             "https://push2his.eastmoney.com/api/qt/stock/kline/get",
@@ -1030,9 +1078,9 @@ def _us_anchor_sum(code: str, venue: int, through: date) -> float | None:
         )
         klines = ((json.loads(text).get("data") or {}).get("klines")) or []
     except Exception:
-        return None
+        return []
     limit = through.isoformat()
-    closes: list[float] = []
+    closes: list[tuple[str, float]] = []
     for row in klines:
         parts = str(row).split(",")
         if len(parts) < 2 or parts[0] > limit:
@@ -1042,10 +1090,139 @@ def _us_anchor_sum(code: str, venue: int, through: date) -> float | None:
         except ValueError:
             continue
         if price > 0:
-            closes.append(price)
+            closes.append((parts[0], price))
+    return closes
+
+
+def _us_sina_klines(code: str, through: date) -> list[tuple[str, float]]:
+    """Unadjusted US closes from Sina when Eastmoney history is blocked."""
+    try:
+        import akshare as ak
+
+        frame = ak.stock_us_daily(symbol=code, adjust="")
+    except Exception:
+        return []
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    limit = through.isoformat()
+    closes: list[tuple[str, float]] = []
+    for row in frame.itertuples(index=False):
+        try:
+            day = str(getattr(row, "date"))[:10]
+            price = float(getattr(row, "close"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if day > limit or price <= 0:
+            continue
+        closes.append((day, price))
+    return closes
+
+
+_us_eastmoney_hist_down_until = 0.0
+
+
+def _us_klines(code: str, venue: int, through: date) -> list[tuple[str, float]]:
+    """Daily closes on or before `through`. Eastmoney first; Sina when that feed is down."""
+    global _us_eastmoney_hist_down_until
+    if time.time() >= _us_eastmoney_hist_down_until:
+        closes = _us_eastmoney_klines(code, int(venue or 0), through)
+        if closes:
+            return closes
+        for candidate in (105, 106, 107):
+            if candidate == int(venue or 0):
+                continue
+            closes = _us_eastmoney_klines(code, candidate, through)
+            if closes:
+                return closes
+        # Empty responses / connection resets usually mean the his feed is rate-limited.
+        _us_eastmoney_hist_down_until = time.time() + 600
+    return _us_sina_klines(code, through)
+
+
+def _us_anchor_sum(code: str, venue: int, through: date) -> float | None:
+    """Sum of the 19 completed US closes on or before `through`. Raw prices, same list as the quote."""
+    closes = [price for _day, price in _us_klines(code, venue, through)]
     if len(closes) < 19:
         return None
     return sum(closes[-19:])
+
+
+def _us_session_close_and_anchor(
+    code: str, venue: int, day: date
+) -> tuple[float, float, int] | None:
+    """Session close on `day` plus the sum of the prior 19 closes."""
+    tip = day.isoformat()
+    closes = _us_klines(code, int(venue or 0), day)
+    if len(closes) < 20 or closes[-1][0] != tip:
+        return None
+    return closes[-1][1], sum(price for _day, price in closes[-20:-1]), int(venue or 0)
+
+
+def _us_history_ma20_inputs(db, day: date) -> tuple[list[dict], dict[str, float]]:
+    """Rebuild tip closes and 19-day anchors when the bar store never caught that session."""
+    from app.models.entities import MarketSymbol
+    from app.services import market_bars
+
+    # Prefer a fresh list so venue codes match the quote books.
+    live = _live_prices("us")
+    if len(live) >= _MA_LIST_FLOOR.get("us", 8000):
+        names = [(item["symbol"], int(item["venue"])) for item in live]
+    else:
+        names = [
+            (symbol, int(venue or 0))
+            for symbol, venue in (
+                db.query(MarketSymbol.symbol, MarketSymbol.venue)
+                .filter(MarketSymbol.market == "us", MarketSymbol.fetch_state == "ok")
+                .all()
+            )
+        ]
+    prices: list[dict] = []
+    stored: dict[str, float] = {}
+    done = 0
+    total = len(names)
+
+    def one(row: tuple[str, int]) -> tuple[str, int, tuple[float, float, int] | None]:
+        symbol, venue = row
+        return symbol, venue, _us_session_close_and_anchor(symbol, venue, day)
+
+    # Sina full-history downloads are heavy; keep this low when Eastmoney is down.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for symbol, venue, pair in pool.map(one, names):
+            done += 1
+            if done % 200 == 0 or done == total:
+                logger.warning(
+                    "close ma20 history %s %s/%s tips=%s",
+                    day.isoformat(),
+                    done,
+                    total,
+                    len(prices),
+                )
+            if pair is None:
+                continue
+            close, anchor, resolved_venue = pair
+            prices.append(
+                {
+                    "symbol": symbol,
+                    "code": symbol,
+                    "venue": resolved_venue or venue,
+                    "price": close,
+                    # Close-only tip: repeat close so MySQL upsert keeps open/high/low columns.
+                    "open": close,
+                    "high": close,
+                    "low": close,
+                    "volume": 1,
+                    "amount": None,
+                    "prev_close": None,
+                }
+            )
+            stored[symbol] = anchor
+    if prices:
+        try:
+            market_bars.append_session(db, "us", day, prices)
+        except Exception:
+            logger.exception("history tip append failed for us %s", day.isoformat())
+            db.rollback()
+    return prices, stored
 
 
 def _anchor_sum(code: str, through: date) -> float | None:
@@ -1075,7 +1252,7 @@ def _bar_store_sums(db, market: str, day: date, phase: str, prices: list[dict]) 
     from app.services import market_bars
 
     try:
-        if phase == "pm" and arms_due(market) == (day, phase) and _was_session(market, day):
+        if _closes_session(market, phase) and arms_due(market) == (day, phase) and _was_session(market, day):
             market_bars.append_session(db, market, day, prices)
         sums = market_bars.close_sums(db, market, day)
     except Exception:
@@ -1098,63 +1275,144 @@ def _fill_above_ma20(market: str, day: date, phase: str) -> None:
 
     from app.core.database import SessionLocal
     from app.models.entities import ArmsReading, BreadthDay, MaAnchor
+    from app.services import market_bars
 
     if market not in _LISTS:
         return
     through = _previous_weekday(day)
-    prices = _live_prices(market)
-    minimum = 1000 if market == "cn" else 8000
-    if len(prices) < minimum:
-        return
+    due_now = arms_due(market) == (day, phase)
+    minimum = _MA_LIST_FLOOR.get(market, 8000)
     db = SessionLocal()
     try:
-        stored = _bar_store_sums(db, market, day, phase, prices)
-        from_store = stored is not None
-        if not from_store:
-            db.query(MaAnchor).filter(MaAnchor.market == market, MaAnchor.through_date != through).delete()
-            stored = {
-                row.symbol: float(row.close_sum)
-                for row in db.query(MaAnchor)
-                .filter(MaAnchor.market == market, MaAnchor.through_date == through)
-                .all()
-            }
-        # Stored bars already cover the market, so no name is requested one by one.
-        missing = [] if from_store else [item for item in prices if item["symbol"] not in stored]
-
-        def anchor(item: dict) -> tuple[str, float | None]:
-            if market == "cn":
-                return item["symbol"], _anchor_sum(item["symbol"], through)
-            return item["symbol"], _us_anchor_sum(item["code"], item["venue"], through)
-
-        def remember(found: list[tuple[str, float]]) -> None:
-            if not found:
-                return
-            db.add_all(
-                [
-                    MaAnchor(market=market, symbol=symbol, through_date=through, close_sum=Decimal(str(round(total, 4))))
-                    for symbol, total in found
-                ]
+        wanted = {key for key, _label, _pair in _compute_books(market)}
+        existing = (
+            db.query(ArmsReading.book, ArmsReading.above_ma20)
+            .filter(
+                ArmsReading.market == market,
+                ArmsReading.bar_date == day,
+                ArmsReading.phase == phase,
+                ArmsReading.book.in_(wanted),
             )
-            db.commit()
-            stored.update(found)
+            .all()
+        )
+        if wanted and {row.book for row in existing} >= wanted and all(row.above_ma20 is not None for row in existing):
+            return
+        history_ready = False
+        # Prefer stored tip closes for historical days. Live prints only match the
+        # current due session; using them for an older Arms day invents a false %.
+        store_prices = market_bars.session_prices(db, market, day)
+        if len(store_prices) >= minimum:
+            prices = store_prices
+            logger.warning(
+                "close ma20 %s %s using store tips %s",
+                market,
+                day.isoformat(),
+                len(prices),
+            )
+        elif due_now:
+            prices = _live_prices(market)
+            # Persist the finished tip even when the live list is too thin for MA20.
+            # US Eastmoney often returns 0 names and Sina is slow; skipping append here
+            # left market_bar stuck for days while Arms rows still got written.
+            if prices and _closes_session(market, phase) and _was_session(market, day):
+                try:
+                    written = market_bars.append_session(db, market, day, prices)
+                    if written:
+                        logger.warning(
+                            "close append %s %s wrote %s tips (list=%s)",
+                            market,
+                            day.isoformat(),
+                            written,
+                            len(prices),
+                        )
+                except Exception:
+                    logger.exception("close append failed for %s %s", market, day.isoformat())
+                    db.rollback()
+            if len(prices) < minimum:
+                logger.warning(
+                    "close ma20 skipped for %s %s: live list %s < %s",
+                    market,
+                    day.isoformat(),
+                    len(prices),
+                    minimum,
+                )
+                return
+        else:
+            if market != "us":
+                logger.warning(
+                    "close ma20 skipped for %s %s: store tips %s < %s (not live due)",
+                    market,
+                    day.isoformat(),
+                    len(store_prices),
+                    minimum,
+                )
+                return
+            logger.warning(
+                "close ma20 %s %s store tips %s < %s; rebuilding from history feeds",
+                market,
+                day.isoformat(),
+                len(store_prices),
+                minimum,
+            )
+            prices, stored = _us_history_ma20_inputs(db, day)
+            if len(prices) < minimum:
+                logger.warning(
+                    "close ma20 skipped for %s %s: kline tips %s < %s",
+                    market,
+                    day.isoformat(),
+                    len(prices),
+                    minimum,
+                )
+                return
+            history_ready = True
+        if not history_ready:
+            stored = _bar_store_sums(db, market, day, phase, prices)
+            from_store = stored is not None
+            if not from_store:
+                # Keep other through_date rows so a historical retry does not wipe the live cache.
+                stored = {
+                    row.symbol: float(row.close_sum)
+                    for row in db.query(MaAnchor)
+                    .filter(MaAnchor.market == market, MaAnchor.through_date == through)
+                    .all()
+                }
+            # Stored bars already cover the market, so no name is requested one by one.
+            missing = [] if from_store else [item for item in prices if item["symbol"] not in stored]
 
-        def fetch(items: list[dict]) -> None:
-            found: list[tuple[str, float]] = []
-            with ThreadPoolExecutor(max_workers=16) as pool:
-                for symbol, total in pool.map(anchor, items):
-                    if total is None:
-                        continue
-                    found.append((symbol, total))
-                    if len(found) >= 250:
-                        remember(found)
-                        found = []
-            remember(found)
+            def anchor(item: dict) -> tuple[str, float | None]:
+                if market == "cn":
+                    return item["symbol"], _anchor_sum(item["symbol"], through)
+                return item["symbol"], _us_anchor_sum(item["code"], item["venue"], through)
 
-        if missing:
-            fetch(missing)
-            missing = [item for item in prices if item["symbol"] not in stored]
-            if missing and len(stored) >= len(prices) * 0.5:
+            def remember(found: list[tuple[str, float]]) -> None:
+                if not found:
+                    return
+                db.add_all(
+                    [
+                        MaAnchor(market=market, symbol=symbol, through_date=through, close_sum=Decimal(str(round(total, 4))))
+                        for symbol, total in found
+                    ]
+                )
+                db.commit()
+                stored.update(found)
+
+            def fetch(items: list[dict]) -> None:
+                found: list[tuple[str, float]] = []
+                with ThreadPoolExecutor(max_workers=16) as pool:
+                    for symbol, total in pool.map(anchor, items):
+                        if total is None:
+                            continue
+                        found.append((symbol, total))
+                        if len(found) >= 250:
+                            remember(found)
+                            found = []
+                remember(found)
+
+            if missing:
                 fetch(missing)
+                missing = [item for item in prices if item["symbol"] not in stored]
+                if missing and len(stored) >= len(prices) * 0.5:
+                    fetch(missing)
         buckets = {
             key: {"above": 0, "valid": 0, "total": 0}
             for key, _label, _pair in _compute_books(market)
@@ -1186,7 +1444,7 @@ def _fill_above_ma20(market: str, day: date, phase: str) -> None:
             if row is None:
                 continue
             # Smaller boards (STAR / ChiNext / CSI 300) only need half coverage.
-            floor = 30 if book in {"cn_star", "cn_cyb", "cn_hs300"} else 50
+            floor = _MA_NARROW_FLOOR if book in {"cn_star", "cn_cyb", "cn_hs300"} else _MA_BOOK_FLOOR
             covered = slot["total"] > 0 and slot["valid"] >= floor and slot["valid"] >= slot["total"] * _MA_COVERAGE
             if not covered:
                 continue
@@ -1209,14 +1467,65 @@ def _fill_above_ma20(market: str, day: date, phase: str) -> None:
 _ma20_running: set[str] = set()
 
 
-def _schedule_above_ma20(market: str, day: date, phase: str) -> None:
+def _incomplete_ma20_days(market: str, *, limit: int = 10) -> list[tuple[date, str]]:
+    """Recent pm Arms checkpoints that still lack above_ma20 on any compute book."""
+    from app.core.database import SessionLocal
+    from app.models.entities import ArmsReading
+
+    wanted = {key for key, _label, _pair in _compute_books(market)}
+    if not wanted:
+        return []
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(ArmsReading.bar_date, ArmsReading.phase, ArmsReading.above_ma20)
+            .filter(
+                ArmsReading.market == market,
+                ArmsReading.book.in_(wanted),
+                ArmsReading.phase.in_(["pm", "1530"]),
+            )
+            .order_by(ArmsReading.bar_date.desc())
+            .limit(limit * max(len(wanted), 1))
+            .all()
+        )
+    finally:
+        db.close()
+    by_day: dict[date, list] = {}
+    for day, phase, above in rows:
+        by_day.setdefault(day, []).append((phase, above))
+    incomplete: list[tuple[date, str]] = []
+    for day in sorted(by_day.keys(), reverse=True):
+        cells = by_day[day]
+        if any(value is None for _phase, value in cells):
+            phase = "1530" if any(item[0] == "1530" for item in cells) else "pm"
+            incomplete.append((day, phase))
+        if len(incomplete) >= limit:
+            break
+    incomplete.reverse()
+    return incomplete
+
+
+def _schedule_above_ma20(market: str, day: date | None = None, phase: str | None = None) -> None:
+    """Fill MA20 for the requested day and any recent incomplete Arms checkpoints."""
     if market in _ma20_running:
         return
     _ma20_running.add(market)
 
     def work() -> None:
         try:
-            _fill_above_ma20(market, day, phase)
+            ordered: list[tuple[date, str]] = []
+            due = arms_due(market)
+            if due:
+                ordered.append(due)
+            if day is not None and phase is not None:
+                target = (day, phase)
+                if target not in ordered:
+                    ordered.append(target)
+            for item in _incomplete_ma20_days(market):
+                if item not in ordered:
+                    ordered.append(item)
+            for session_day, session_phase in ordered:
+                _fill_above_ma20(market, session_day, session_phase)
         finally:
             _ma20_running.discard(market)
 
@@ -1764,11 +2073,25 @@ def ensure_arms_reading(market: str, now: datetime | None = None):
                             ):
                                 remember_breadth(db, fresh)
         if not rows:
-            latest = (
+            candidates = (
                 db.query(ArmsReading)
-                .filter(ArmsReading.market == market, ArmsReading.book == _default_book(market))
-                .order_by(ArmsReading.bar_date.desc(), ArmsReading.phase.desc())
-                .first()
+                .filter(
+                    ArmsReading.market == market,
+                    ArmsReading.book == _default_book(market),
+                    ArmsReading.phase.notin_(_SNAPSHOT_PHASES),
+                )
+                .order_by(ArmsReading.bar_date.desc())
+                .limit(8)
+                .all()
+            )
+            latest = max(
+                candidates,
+                key=lambda row: (
+                    row.bar_date,
+                    _closes_session(market, row.phase),
+                    _PHASE_RANK.get(row.phase, 0),
+                ),
+                default=None,
             )
             if latest is not None:
                 rows = (
@@ -1784,14 +2107,17 @@ def ensure_arms_reading(market: str, now: datetime | None = None):
         primary = next((row for row in rows if row.book == _default_book(market)), None)
         if primary is None:
             return None, "", []
-        # Retry while the percentage is still blank. An earlier partial write of
-        # ma_total used to stop the retry even though above_ma20 was never set.
+        # Retry while the percentage is still blank — including older Arms days that
+        # only filled some books (e.g. NYSE) before the due day rolled forward.
         pending = bool(due) and any(
             row.above_ma20 is None and row.bar_date == due[0] and row.phase == due[1]
             for row in rows
         )
-        if pending:
+        stale = _incomplete_ma20_days(market)
+        if pending and due:
             _schedule_above_ma20(market, due[0], due[1])
+        elif stale:
+            _schedule_above_ma20(market, stale[0][0], stale[0][1])
         by_key = {}
         for row in rows:
             item = _public_reading(row)
@@ -1850,7 +2176,10 @@ def capture_due_close(market: str) -> None:
         return
     day, phase = due
     missing, ma_pending = _checkpoint_gaps(market, day, phase)
-    if not missing and not ma_pending:
+    stale = _incomplete_ma20_days(market)
+    if not missing and not ma_pending and not stale:
+        # Still try to persist tip closes when MA20 already landed via anchors alone.
+        _ensure_session_tips(market, day)
         return
     if missing:
         cached = _book_cache.get(market)
@@ -1867,9 +2196,54 @@ def capture_due_close(market: str) -> None:
             finally:
                 with _scan_lock:
                     _scan_threads.pop(market, None)
-    elif ma_pending:
-        logger.warning("close capture ma20 %s %s %s", market, day.isoformat(), phase)
+    elif ma_pending or stale:
+        logger.warning(
+            "close capture ma20 %s %s %s stale=%s",
+            market,
+            day.isoformat(),
+            phase,
+            ",".join(item[0].isoformat() for item in stale[:5]) or "-",
+        )
     ensure_arms_reading(market)
+    _ensure_session_tips(market, day)
+
+
+def _ensure_session_tips(market: str, day: date) -> None:
+    """Append the due session's live tips when the bar store is still thin for that day."""
+    due = arms_due(market)
+    if (
+        market not in _LISTS
+        or due is None
+        or due[0] != day
+        or not _closes_session(market, due[1])
+        or not _was_session(market, day)
+    ):
+        return
+    from app.core.database import SessionLocal
+    from app.services import market_bars
+
+    minimum = _MA_LIST_FLOOR.get(market, 8000)
+    db = SessionLocal()
+    try:
+        if len(market_bars.session_prices(db, market, day)) >= minimum:
+            return
+        prices = _live_prices(market)
+        if not prices:
+            return
+        written = market_bars.append_session(db, market, day, prices)
+        if written:
+            logger.warning(
+                "close tip catch-up %s %s wrote %s tips (list=%s)",
+                market,
+                day.isoformat(),
+                written,
+                len(prices),
+            )
+    except Exception:
+        logger.exception("close tip catch-up failed for %s %s", market, day.isoformat())
+        db.rollback()
+    finally:
+        db.close()
 
 
 def _close_loop() -> None:
@@ -2018,7 +2392,14 @@ def breadth_history_payload(db, market: str, book: str = "") -> dict:
     )
     by_day = {}
     for reading in checkpoints:
-        if reading.bar_date not in by_day or reading.phase == "pm":
+        prior = by_day.get(reading.bar_date)
+        if prior is None or (
+            _closes_session(market, reading.phase)
+            and (
+                not _closes_session(market, prior.phase)
+                or _PHASE_RANK.get(reading.phase, 0) >= _PHASE_RANK.get(prior.phase, 0)
+            )
+        ):
             by_day[reading.bar_date] = reading
 
     def phase_of(row) -> str:
@@ -2054,7 +2435,18 @@ def breadth_history_payload(db, market: str, book: str = "") -> dict:
             }
             for row in stored[-_HISTORY_DAYS:]
         ],
+        "signals": _signal_study(db, market, book),
     }
+
+
+def _signal_study(db, market: str, book: str) -> dict | None:
+    from app.services.breadth_signals import signal_study
+
+    try:
+        return signal_study(db, market, book)
+    except Exception:
+        logger.exception("breadth signal study failed for %s %s", market, book)
+        return None
 
 
 def _index_tencent(db, name: str, symbol: str) -> dict:

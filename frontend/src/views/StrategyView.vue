@@ -14,7 +14,7 @@ import {
   SafetyOutlined,
 } from '@ant-design/icons-vue'
 import { message } from 'ant-design-vue'
-import { fetchTradingStrategy, fetchStrategyRules, fetchStrategyEngine, fetchBacktest, fetchBacktestCandles, updateHoldingSleeve } from '@/api/portfolio'
+import { fetchTradingStrategy, fetchStrategyRules, fetchStrategyEngine, fetchBacktest, fetchBacktestSymbols, fetchBacktestCandles, updateHoldingAssetClass, updateHoldingSleeve } from '@/api/portfolio'
 import { useTheme } from '@/composables/useTheme'
 import { formatMoney, formatPct, formatQty, pnlClass, tickerOf } from '@/utils/format'
 
@@ -72,7 +72,55 @@ const candidateFilter = ref('ready')
 const backtest = ref(null)
 const backtestLoading = ref(false)
 const backtestError = ref('')
-const backtestSettings = ref({ execution: 'next_open', risk_free_rate_pct: 0, slippage_multiplier: 1 })
+const backtestSettings = ref({ execution: 'current_close', risk_free_rate_pct: 0, slippage_multiplier: 1 })
+const backtestSymbolItems = ref([])
+const backtestSymbolsLoading = ref(false)
+const backtestSymbolsLoaded = ref(false)
+const selectedBacktestSymbols = ref([])
+const heldBacktestSymbols = computed(() => backtestSymbolItems.value.filter((item) => item.held).map((item) => item.symbol))
+const backtestSymbolOptions = computed(() => {
+  const held = backtestSymbolItems.value.filter((item) => item.held)
+  const closed = backtestSymbolItems.value.filter((item) => !item.held)
+  const toOption = (item) => ({
+    value: item.symbol,
+    label: item.name ? `${tickerOf(item.symbol)} · ${item.name}` : tickerOf(item.symbol),
+  })
+  const groups = []
+  if (held.length) groups.push({ label: `当前持仓（${held.length}）`, options: held.map(toOption) })
+  if (closed.length) groups.push({ label: `已清仓（${closed.length}）`, options: closed.map(toOption) })
+  return groups
+})
+function filterBacktestSymbolOption(input, option) {
+  const query = String(input || '').trim().toLowerCase()
+  if (!query) return true
+  return String(option?.label || '').toLowerCase().includes(query) || String(option?.value || '').toLowerCase().includes(query)
+}
+function selectHeldBacktestSymbols() {
+  selectedBacktestSymbols.value = [...heldBacktestSymbols.value]
+}
+function selectAllBacktestSymbols() {
+  selectedBacktestSymbols.value = backtestSymbolItems.value.map((item) => item.symbol)
+}
+let initializingBacktestSymbols = false
+async function loadBacktestSymbols() {
+  if (backtestSymbolsLoading.value || backtestSymbolsLoaded.value) return
+  backtestSymbolsLoading.value = true
+  try {
+    const res = await fetchBacktestSymbols()
+    const items = Array.isArray(res?.items) ? res.items : []
+    backtestSymbolItems.value = items
+    const held = items.filter((item) => item.held).map((item) => item.symbol)
+    initializingBacktestSymbols = true
+    selectedBacktestSymbols.value = held.length ? held : items.map((item) => item.symbol)
+    backtestSymbolsLoaded.value = true
+  } catch {
+    // 加载失败时不阻断回测，回退为后端默认标的池
+  } finally {
+    backtestSymbolsLoading.value = false
+    await nextTick()
+    initializingBacktestSymbols = false
+  }
+}
 const backtestExecution = computed(() => backtest.value?.execution || backtestSettings.value.execution)
 const signalExecutionText = computed(() => backtestExecution.value === 'current_close'
   ? '收盘确认信号 → 当天按收盘价执行（旧口径）'
@@ -300,7 +348,7 @@ const digestStatement = computed(() => {
   const core = Number(sleeveOf('core').target_pct || 50)
   const sat = Number(sleeveOf('satellite').target_pct || 30)
   const cash = Number(sleeveOf('cash').target_pct || 20)
-  return `${formatMoney(equity.value, 'USD', 0)} 里核心最多 ${core}%、卫星最多 ${sat}%、现金不低于 ${cash}%；核心最多 3 只、卫星最多 5 只，各自按实际只数平分该类型的总额：现在核心单只不超过 ${formatMoney(coreSingleCap.value, 'USD', 0)}，卫星单只不超过 ${formatMoney(singleCap.value, 'USD', 0)}。趋势规则分三批每批 ${formatMoney(tranche.value, 'USD', 0)}，反转规则一次买入、单笔止损亏损不超过权益的 1%（${formatMoney(equity.value * 0.01, 'USD', 0)}）。四条买入规则同日共振时按「收缩突破 > 均线交叉 > RSI超卖 > 超跌反弹」取主导规则。1R 是信号日 ATR 对应的止损距离，止损锚定首笔真实入场价；吊灯与触及 MA20 止盈每日收盘复核，不必先完成分批，趋势规则再叠加 +1.5R / +2.5R 各减 1/3、尾仓跟随吊灯。回测默认收盘确认信号、下一交易日开盘成交；加仓要比上一批再抬升 0.25 倍 ATR；清仓后冷却 5 个交易日。实际执行仍需人工确认。`
+  return `${formatMoney(equity.value, 'USD', 0)} 里核心最多 ${core}%、卫星最多 ${sat}%、现金不低于 ${cash}%；核心最多 3 只、卫星最多 5 只，各自按实际只数平分该类型的总额：现在核心单只不超过 ${formatMoney(coreSingleCap.value, 'USD', 0)}，卫星单只不超过 ${formatMoney(singleCap.value, 'USD', 0)}。趋势规则分三批每批 ${formatMoney(tranche.value, 'USD', 0)}，反转规则一次买入、单笔止损亏损不超过权益的 1%（${formatMoney(equity.value * 0.01, 'USD', 0)}）。四条买入规则同日共振时按「收缩突破 > 均线交叉 > RSI超卖 > 超跌反弹」取主导规则。1R 是信号日 ATR 对应的止损距离，止损锚定首笔真实入场价；吊灯与触及 MA20 止盈每日收盘复核，不必先完成分批，趋势规则再叠加 +1.5R / +2.5R 各减 1/3、尾仓跟随吊灯。回测默认收盘确认信号、信号当日收盘成交；加仓要比上一批再抬升 0.25 倍 ATR；清仓后冷却 5 个交易日。实际执行仍需人工确认。`
 })
 
 function strategyText() {
@@ -334,8 +382,8 @@ function strategyText() {
   lines.push(
     '',
     '## 三、加仓与卖出纪律',
-    '- 回测默认收盘确认买入或卖出信号，下一交易日开盘成交；真实下单仍需人工确认。',
-    '- 加仓只在盈利时发生，且要「再抬升一档」：收盘高于均价、并且比上一批买价高出至少 0.25 倍初始 ATR，下一交易日开盘再买一批。最多三批。',
+    '- 回测默认收盘确认买入或卖出信号，信号当日收盘成交；真实下单仍需人工确认。',
+    '- 加仓只在盈利时发生，且要「再抬升一档」：收盘高于均价、并且比上一批买价高出至少 0.25 倍初始 ATR，按所选执行口径再买一批。最多三批。',
     '- 止损只有一套：各规则的 ATR 止损锚定首笔入场价，盈利加仓摊高均价后不会被正常回踩误杀。',
     '- 吊灯移动止盈与反转触及 MA20 止盈每日收盘复核，不必先完成分批减仓；不假定日线盘中成交。',
     '- 只有趋势规则做分批减仓：+1.5R 减 1/3，+2.5R 再减 1/3，尾仓跟随 ATR 吊灯。反转规则不分批，直接按上面的止盈条件一次清仓。',
@@ -419,6 +467,7 @@ async function copyStrategy() {
 
 // 核心、卫星是上限，现金是下限；gap 为负都表示越线。
 function gapText(gap, key) {
+  if (key === 'bond') return '单独持有'
   const amount = Number(gap)
   const floor = key === 'cash'
   if (!Number.isFinite(amount) || Math.abs(amount) < 1) return floor ? '贴着下限' : '贴着上限'
@@ -428,6 +477,7 @@ function gapText(gap, key) {
 }
 
 function sleeveBound(sleeve) {
+  if (sleeve.key === 'bond') return '不计入组合'
   return sleeve.key === 'cash' ? `不低于 ${sleeve.target_pct}%` : `0～${sleeve.target_pct}%`
 }
 
@@ -502,7 +552,12 @@ const sleeveOptions = [
   { value: 'core', label: '核心' },
   { value: 'satellite', label: '卫星' },
 ]
+const assetClassOptions = [
+  { value: 'stock', label: '股票' },
+  { value: 'bond', label: '债券' },
+]
 const sleeveSaving = ref('')
+const assetClassSaving = ref('')
 
 async function changeSleeve(item, sleeve) {
   if (sleeve === item.sleeve_key) return
@@ -518,8 +573,28 @@ async function changeSleeve(item, sleeve) {
   }
 }
 
+async function changeAssetClass(item, assetClass) {
+  const previous = item.sleeve_key === 'bond' ? 'bond' : 'stock'
+  if (assetClass === previous || assetClassSaving.value) return
+  assetClassSaving.value = item.symbol
+  try {
+    await updateHoldingAssetClass({ symbol: item.symbol, asset_class: assetClass })
+    message.success(`${item.ticker} 已设为${assetClass === 'bond' ? '债券' : '股票'}`)
+    await load()
+  } catch (e) {
+    message.error(e?.response?.data?.detail || e?.message || '没有保存')
+  } finally {
+    assetClassSaving.value = ''
+  }
+}
+
 async function runBacktest() {
   if (backtestLoading.value) return
+  if (!backtestSymbolsLoaded.value) await loadBacktestSymbols()
+  if (backtestSymbolItems.value.length > 0 && selectedBacktestSymbols.value.length === 0) {
+    backtestError.value = '请至少选择一只回测标的。'
+    return
+  }
   const riskFree = backtestSettings.value.risk_free_rate_pct
   const slippage = backtestSettings.value.slippage_multiplier
   if (riskFree == null || !Number.isFinite(Number(riskFree)) || Number(riskFree) < -5 || Number(riskFree) > 30
@@ -532,7 +607,11 @@ async function runBacktest() {
   backtest.value = null
   backtestError.value = ''
   try {
-    const result = await fetchBacktest({ ...rangeParams(), ...backtestSettings.value })
+    const params = { ...rangeParams(), ...backtestSettings.value }
+    if (selectedBacktestSymbols.value.length > 0) {
+      params.symbols = selectedBacktestSymbols.value.join(',')
+    }
+    const result = await fetchBacktest(params)
     if (token === backtestToken) backtest.value = result
   } catch (exception) {
     if (token === backtestToken) backtestError.value = exception?.response?.data?.detail || exception?.message || '回测没有跑完'
@@ -1489,8 +1568,21 @@ watch(backtestSettings, () => {
   klineOpen.value = false
 }, { deep: true })
 
+watch(selectedBacktestSymbols, () => {
+  if (initializingBacktestSymbols) return
+  backtestToken += 1
+  backtest.value = null
+  backtestError.value = ''
+  klineOpen.value = false
+}, { deep: true })
+
+watch(() => props.section, (section) => {
+  if (section === 'backtest') loadBacktestSymbols()
+})
+
 onMounted(() => {
   load()
+  if (props.section === 'backtest') loadBacktestSymbols()
   window.addEventListener('resize', onKlineResize)
 })
 onUnmounted(() => {
@@ -1647,7 +1739,7 @@ onUnmounted(() => {
                     <div class="dsleeve-now" :style="{ width: `${Math.min(Number(sleeve.current_pct), 100)}%` }"></div>
                   </div>
                   <div class="dsleeve-foot">
-                    <span>{{ formatMoney(sleeve.current_amount, 'USD', 0) }} / {{ formatMoney(sleeve.target_amount, 'USD', 0) }}</span>
+                    <span>{{ formatMoney(sleeve.current_amount, 'USD', 0) }}<template v-if="sleeve.key !== 'bond'"> / {{ formatMoney(sleeve.target_amount, 'USD', 0) }}</template></span>
                     <em>{{ gapText(sleeve.gap, sleeve.key) }}</em>
                   </div>
                 </div>
@@ -1733,7 +1825,7 @@ onUnmounted(() => {
                 <ArrowRightOutlined class="dexit-arrow" />
                 <span class="dexit trail"><b>ATR 吊灯</b><em>清掉尾仓</em></span>
               </div>
-              <p class="dexit-foot">各规则的 ATR 止损用信号日 ATR、锚定首笔真实入场价；吊灯止盈与反转触及 MA20 每日收盘复核，不必先分批。时间止损：均线交叉 15 日、收缩突破 20 日（浮盈达 1.5 倍 ATR 豁免），RSI超卖 10 日、超跌反弹 8 日无条件；满 40 天四条规则都不成立则清仓。回测默认收盘确认信号、下一交易日开盘买卖；加仓要收盘高于均价且比上一批再高 0.25 倍 ATR；清仓后 5 个交易日不买回。真实执行仍需人工确认。</p>
+              <p class="dexit-foot">各规则的 ATR 止损用信号日 ATR、锚定首笔真实入场价；吊灯止盈与反转触及 MA20 每日收盘复核，不必先分批。时间止损：均线交叉 15 日、收缩突破 20 日（浮盈达 1.5 倍 ATR 豁免），RSI超卖 10 日、超跌反弹 8 日无条件；满 40 天四条规则都不成立则清仓。回测默认收盘确认信号、信号当日收盘买卖；加仓要收盘高于均价且比上一批再高 0.25 倍 ATR；清仓后 5 个交易日不买回。真实执行仍需人工确认。</p>
             </div>
           </div>
 
@@ -1798,7 +1890,7 @@ onUnmounted(() => {
           <p class="alloc-kicker">现在</p>
           <div class="alloc-bar" aria-label="当前核心、卫星和现金占比">
             <div
-              v-for="item in (allocation?.sleeves || []).filter((row) => Number(row.current_pct) >= 0.5)"
+              v-for="item in (allocation?.sleeves || []).filter((row) => row.key !== 'bond' && Number(row.current_pct) >= 0.5)"
               :key="item.key"
               class="seg"
               :class="item.key === 'satellite' ? 'sat' : item.key"
@@ -1818,22 +1910,48 @@ onUnmounted(() => {
             </article>
           </div>
           <div v-if="allocation?.names?.length" class="alloc-names">
+            <div class="alloc-name alloc-name-head">
+              <span>代码</span>
+              <span>仓位</span>
+              <span>资产</span>
+              <span>市值</span>
+              <span>占比</span>
+              <span>余量</span>
+            </div>
             <div v-for="item in allocation.names" :key="item.symbol" class="alloc-name">
               <b>{{ item.ticker }}</b>
               <a-select
+                v-if="item.sleeve_key !== 'bond'"
                 :value="item.sleeve_key"
                 :options="sleeveOptions"
                 :loading="sleeveSaving === item.symbol"
                 :disabled="!!sleeveSaving"
                 size="small"
                 class="alloc-sleeve"
-                :aria-label="`${item.ticker} 的类型`"
+                :aria-label="`${item.ticker} 的仓位`"
                 @change="(value) => changeSleeve(item, value)"
               />
+              <span v-else class="alloc-sleeve">—</span>
+              <a-select
+                :value="item.sleeve_key === 'bond' ? 'bond' : 'stock'"
+                :options="assetClassOptions"
+                :loading="assetClassSaving === item.symbol"
+                :disabled="!!assetClassSaving"
+                size="small"
+                class="alloc-sleeve"
+                :aria-label="`${item.ticker} 的资产类型`"
+                @change="(value) => changeAssetClass(item, value)"
+              />
               <span>{{ formatMoney(item.market_value, 'USD', 0) }}</span>
-              <span>{{ Number(item.weight).toFixed(1) }}%</span>
-              <span :class="Number(item.room) < 0 ? 'pnl-down' : ''">
-                {{ Number(item.room) < 0 ? `超上限 ${formatMoney(Math.abs(item.room), 'USD', 0)}` : `距上限 ${formatMoney(item.room, 'USD', 0)}` }}
+              <span>{{ item.sleeve_key === 'bond' ? '—' : `${Number(item.weight).toFixed(1)}%` }}</span>
+              <span :class="item.sleeve_key !== 'bond' && Number(item.room) < 0 ? 'pnl-down' : ''">
+                {{
+                  item.sleeve_key === 'bond'
+                    ? '不计入组合'
+                    : Number(item.room) < 0
+                      ? `超上限 ${formatMoney(Math.abs(item.room), 'USD', 0)}`
+                      : `距上限 ${formatMoney(item.room, 'USD', 0)}`
+                }}
               </span>
             </div>
           </div>
@@ -1862,7 +1980,7 @@ onUnmounted(() => {
             <h3>只在盈利时加仓</h3>
             <ol>
               <li>下单前在备注写一句买入理由，写不出来就不买。</li>
-              <li>分三批：1/3 试仓 → 站稳再加 → 突破再加。<b>只有趋势规则分批；收盘要高于均价，且比上一批买价再高出至少 0.25 倍初始 ATR，回测默认下一交易日开盘再买一批。</b></li>
+              <li>分三批：1/3 试仓 → 站稳再加 → 突破再加。<b>只有趋势规则分批；收盘要高于均价，且比上一批买价再高出至少 0.25 倍初始 ATR，回测默认按信号当日收盘再买一批。</b></li>
               <li>同一标的清仓后，<b>强制间隔 5 个交易日</b>才能重新建仓。</li>
             </ol>
             <div class="reentry-guide">
@@ -2236,13 +2354,35 @@ onUnmounted(() => {
 
         <template v-if="props.section === 'backtest'">
         <h2 id="strategy-backtest" class="section-title"><span class="section-number">01</span>历史回测<span class="section-badge">AKQuant</span></h2>
-        <p class="section-sub">使用复盘顶部的日期范围，点击“刷新数据”重跑。清空日期则用全部已有日线。仅回测持仓与已清仓标的，不限只数，不加入观察名单。普通股票直接读取全市场数据库中的已收盘日线，ETF 沿用原日线数据源。总资金美股 3 万美元、A 股 30 万人民币：核心的标的平分 50%，卫星的标的平分 30%，其余留作现金；符合条件的标的不足 4 只时不分核心卫星，平分 80%。数字不进累计盈亏。</p>
+        <p class="section-sub">使用复盘顶部的日期范围，点击“刷新数据”重跑。清空日期则用全部已有日线。默认选中当前持仓，可在下方自由增删持仓或已清仓标的，不加入观察名单。普通股票直接读取全市场数据库中的已收盘日线，ETF 沿用原日线数据源。总资金美股 3 万美元、A 股 30 万人民币：核心的标的平分 50%，卫星的标的平分 30%，其余留作现金；符合条件的标的不足 4 只时不分核心卫星，平分 80%。数字不进累计盈亏。</p>
 
         <div class="bt-settings" aria-label="回测执行与费用设置">
-          <label><span>执行口径</span><a-select v-model:value="backtestSettings.execution" :disabled="backtestLoading" aria-label="回测执行口径" :options="[{ value: 'next_open', label: '下一交易日开盘（默认）' }, { value: 'current_close', label: '信号当日收盘（旧口径）' }]" /></label>
+          <div class="bt-symbols-field">
+            <div class="bt-symbols-head">
+              <span>回测股票（已选 {{ selectedBacktestSymbols.length }} / {{ backtestSymbolItems.length }}）</span>
+              <div class="bt-symbols-actions">
+                <button type="button" :disabled="backtestLoading || !heldBacktestSymbols.length" @click="selectHeldBacktestSymbols">仅持仓</button>
+                <button type="button" :disabled="backtestLoading || !backtestSymbolItems.length" @click="selectAllBacktestSymbols">全选</button>
+              </div>
+            </div>
+            <a-select
+              v-model:value="selectedBacktestSymbols"
+              mode="multiple"
+              show-search
+              allow-clear
+              :loading="backtestSymbolsLoading"
+              :disabled="backtestLoading"
+              :options="backtestSymbolOptions"
+              :filter-option="filterBacktestSymbolOption"
+              :max-tag-count="'responsive'"
+              placeholder="默认选中当前持仓，可搜索添加或移除标的"
+              aria-label="回测股票多选"
+            />
+          </div>
+          <label><span>执行口径</span><a-select v-model:value="backtestSettings.execution" :disabled="backtestLoading" aria-label="回测执行口径" :options="[{ value: 'current_close', label: '信号当日收盘（默认）' }, { value: 'next_open', label: '下一交易日开盘（对照）' }]" /></label>
           <label><span>同币种无风险年化 / %</span><a-input-number v-model:value="backtestSettings.risk_free_rate_pct" :min="-5" :max="30" :precision="2" :step="0.25" :disabled="backtestLoading" aria-label="回测无风险年化收益率百分比" /></label>
           <label><span>滑点倍数</span><a-input-number v-model:value="backtestSettings.slippage_multiplier" :min="1" :max="5" :precision="2" :step="0.5" :disabled="backtestLoading" aria-label="回测滑点倍数" /></label>
-          <p>修改后不自动运行，请点击顶部“刷新数据”。旧收盘口径只作敏感性对照，不能视为可复现的实盘成交；无风险率默认 0%，不自动读取美债。</p>
+          <p>修改后不自动运行，请点击顶部“刷新数据”。默认信号当日收盘撮合可能偏乐观；下一交易日开盘口径可作更接近可交易性的对照。无风险率默认 0%，不自动读取美债。</p>
         </div>
 
         <a-alert v-if="backtestError" type="error" :message="backtestError" show-icon class="err" />
@@ -2389,7 +2529,7 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
-          <p class="section-sub">都从首笔真实成交价量起，以 1R（信号日 ATR 对应的止损距离）为单位。<template v-if="backtestExecution === 'next_open'">从开盘买入当日计算到开盘清仓前一日，不计清仓后当日的高低波动。</template><template v-else>旧收盘口径从买入后的下一根 K 线计算到收盘清仓当天。</template>“最深回撤”是持有期间最低价离入场价的距离，1.00R 表示日线最低价触及止损线，不能据此假定盘中止损成交。MAE/MFE 只用于诊断，不直接证明应收紧或放宽止损；日线高低价不提供盘中路径与成交顺序。</p>
+          <p class="section-sub">都从首笔真实成交价量起，以 1R（信号日 ATR 对应的止损距离）为单位。<template v-if="backtestExecution === 'next_open'">下一交易日开盘口径：从开盘买入当日计算到开盘清仓前一日，不计清仓后当日的高低波动。</template><template v-else>信号当日收盘口径：从买入后的下一根 K 线计算到收盘清仓当天。</template>“最深回撤”是持有期间最低价离入场价的距离，1.00R 表示日线最低价触及止损线，不能据此假定盘中止损成交。MAE/MFE 只用于诊断，不直接证明应收紧或放宽止损；日线高低价不提供盘中路径与成交顺序。</p>
         </template>
         <div v-if="backtestCycles.length" class="table-wrap bt-cycles">
           <table>
@@ -2665,6 +2805,11 @@ onUnmounted(() => {
 
 <style scoped>
 .bt-settings { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 12px; margin: 0 0 18px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+.bt-symbols-field { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bt-symbols-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 11px; }
+.bt-symbols-actions { display: inline-flex; gap: 10px; }
+.bt-symbols-actions button { padding: 0; border: 0; background: transparent; color: var(--blue); font: inherit; font-size: 11px; cursor: pointer; }
+.bt-symbols-actions button:disabled { opacity: 0.4; cursor: not-allowed; }
 .bt-settings label { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
 .bt-settings label > span { color: var(--muted); font-size: 11px; }
 .bt-settings :deep(.ant-select), .bt-settings :deep(.ant-input-number) { width: 100%; }
@@ -2960,8 +3105,9 @@ h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 27px; 
 .alloc-bar { display: flex; gap: 4px; height: 38px; margin-top: 8px; overflow: hidden; border-radius: 9px; }
 .alloc-kicker { margin: 16px 0 0; font-size: 11px; font-weight: 650; color: #7b8b98; }
 .alloc-names { display: grid; gap: 8px; margin-top: 16px; }
+.alloc-name-head { border-top: none; padding-bottom: 0; color: #8a95a3; font-size: 11px; font-weight: 650; }
 .alloc-sleeve { width: 72px; }
-.alloc-name { display: grid; grid-template-columns: 72px 72px 1fr 52px 1.2fr; gap: 8px; align-items: center; padding: 8px 2px; border-top: 1px solid #e7eeeb; font-size: 12px; color: #5c6b78; font-variant-numeric: tabular-nums; }
+.alloc-name { display: grid; grid-template-columns: 72px 72px 72px 1fr 52px 1.2fr; gap: 8px; align-items: center; padding: 8px 2px; border-top: 1px solid #e7eeeb; font-size: 12px; color: #5c6b78; font-variant-numeric: tabular-nums; }
 .alloc-name b { color: #24384a; font-weight: 650; }
 .seg { display: flex; align-items: center; justify-content: center; min-width: 0; overflow: hidden; color: var(--panel); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .seg.core { flex: 6; background: linear-gradient(90deg, #3d6b61, #4d7c70); }
@@ -3678,8 +3824,8 @@ tbody tr:hover { background: #fafcfb; }
   .section-title { margin-top: 28px; gap: 8px; font-size: 17px; }
   .section-sub { font-size: 11px; }
   .alloc-card { padding: 18px 16px; border-radius: 13px; }
-  .alloc-name { grid-template-columns: 64px 72px 1fr auto; }
-  .alloc-name span:nth-child(4) { display: none; }
+  .alloc-name { grid-template-columns: 64px 72px 72px 1fr auto; }
+  .alloc-name span:nth-child(5) { display: none; }
   .alloc-heading > strong { font-size: 22px; }
   .alloc-bar { height: 32px; }
   .seg.cash span { display: none; }
@@ -3919,6 +4065,7 @@ tbody tr:hover { background: #fafcfb; }
   color: #8ecfb8;
 }
 :global(html[data-theme='dark'] .bt-rule ol ol li::before) { color: #8ecfb8; }
+:global(html[data-theme='dark'] .alloc-name-head) { color: #8a95a3; }
 :global(html[data-theme='dark'] .alloc-name),
 :global(html[data-theme='dark'] .checklist li),
 :global(html[data-theme='dark'] .bt-rule > ol > li),

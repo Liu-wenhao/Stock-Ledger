@@ -47,9 +47,12 @@ class MarketBarStoreTest(unittest.TestCase):
         market_bars.ensure_ohlc_schema(engine)
         market_bars.ensure_ohlc_schema(engine)
 
-        self.assertTrue({"open", "high", "low"}.issubset({column["name"] for column in inspect(engine).get_columns("market_bar")}))
+        self.assertTrue({"open", "high", "low", "amount"}.issubset({column["name"] for column in inspect(engine).get_columns("market_bar")}))
         with engine.connect() as connection:
-            self.assertEqual(connection.execute(text("SELECT close, open, high, low FROM market_bar")).one(), (12.5, None, None, None))
+            self.assertEqual(
+                connection.execute(text("SELECT close, open, high, low, amount FROM market_bar")).one(),
+                (12.5, None, None, None, None),
+            )
         engine.dispose()
 
     def test_history_keeps_provider_ohlc_and_share_volume(self):
@@ -106,6 +109,18 @@ class MarketBarStoreTest(unittest.TestCase):
 
         bar = self.db.get(MarketBar, (ident, day))
         self.assertEqual(tuple(float(value) for value in (bar.open, bar.high, bar.low, bar.close)), (10.0, 12.0, 9.0, 11.0))
+
+    def test_us_snapshot_without_turnover_can_be_written_twice(self):
+        day = date(2026, 12, 21)
+        ident = self._name("us", "INTC", [20.0], day - timedelta(days=1))
+        quote = {"symbol": "INTC", "venue": 105, "price": 21.5, "open": 21.0, "high": 22.0, "low": 20.5, "volume": 1000}
+
+        self.assertEqual(market_bars.append_session(self.db, "us", day, [quote]), 1)
+        self.assertEqual(market_bars.append_session(self.db, "us", day, [quote]), 1)
+
+        bar = self.db.get(MarketBar, (ident, day))
+        self.assertEqual(float(bar.close), 21.5)
+        self.assertIsNone(bar.amount)
 
     def test_scoped_backfill_cannot_clear_the_entire_market(self):
         day = date(2026, 11, 20)

@@ -1,13 +1,21 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import dayjs from 'dayjs'
 import updateLocale from 'dayjs/plugin/updateLocale'
 import 'dayjs/locale/zh-cn'
 import locale from 'ant-design-vue/es/calendar/locale/zh_CN'
+import * as echarts from 'echarts'
 import { fetchDailyHoldings, fetchDailyPnl, fetchPeriodHoldings } from '@/api/portfolio'
 import SymbolCell from '@/components/SymbolCell.vue'
 import { formatMoney, formatPct, pnlClass, toNumber } from '@/utils/format'
 import { useTheme } from '@/composables/useTheme'
+import {
+  axisLabelStyle,
+  axisLineStyle,
+  moneyAxisFormatter,
+  noSplitLine,
+  zeroMarkLine,
+} from '@/utils/chart'
 
 dayjs.extend(updateLocale)
 dayjs.updateLocale('zh-cn', { weekStart: 0 })
@@ -56,6 +64,8 @@ const dailyHoldings = ref({
   items: [],
 })
 let dailyHoldingsRequestId = 0
+const pnlChartRef = ref(null)
+let pnlChart = null
 
 const dailyMoverPool = computed(() =>
   (dailyHoldings.value.items || []).filter((item) => toNumber(item.day_pnl) !== 0),
@@ -113,6 +123,178 @@ const summaryCards = computed(() => {
     { label: worstLabel, value: s.worst_day_pnl, format: 'money' },
   ]
 })
+
+const chartItems = computed(() =>
+  [...(data.value.items || [])].sort((a, b) => String(a.date).localeCompare(String(b.date))),
+)
+
+const chartTitle = computed(() => {
+  const titles = {
+    day: '累计盈亏趋势',
+    month: '累计盈亏趋势',
+    quarter: '累计盈亏趋势',
+    year: '累计盈亏趋势',
+  }
+  return titles[granularity.value] || '累计盈亏趋势'
+})
+
+function chartAxisLabel(item) {
+  const raw = String(item.date || '')
+  if (granularity.value === 'day') return raw.slice(5) || raw
+  if (granularity.value === 'month') {
+    const month = Number(raw.slice(5, 7) || raw.slice(0, 2))
+    return Number.isFinite(month) && month > 0 ? `${month}月` : raw
+  }
+  if (granularity.value === 'quarter') {
+    const month = Number(raw.slice(5, 7))
+    if (Number.isFinite(month) && month > 0) return `Q${Math.ceil(month / 3)}`
+    return raw
+  }
+  return raw.slice(0, 4) || raw
+}
+
+function renderPnlChart() {
+  if (!pnlChartRef.value) return
+  if (!pnlChart) pnlChart = echarts.init(pnlChartRef.value)
+  const compact = window.innerWidth <= 560
+  const items = chartItems.value
+  const labels = items.map(chartAxisLabel)
+  let running = 0
+  const amounts = items.map((item) => {
+    running += toNumber(item.pnl)
+    return running
+  })
+  const periodAmounts = items.map((item) => toNumber(item.pnl))
+  const lastAmount = amounts.length ? amounts[amounts.length - 1] : null
+  const upColor = '#26a69a'
+  const downColor = '#ef5350'
+  const lastColor = lastAmount == null || lastAmount >= 0 ? upColor : downColor
+  const above = amounts.map((v) => (v >= 0 ? v : null))
+  const below = amounts.map((v) => (v <= 0 ? v : null))
+  for (let i = 1; i < amounts.length; i += 1) {
+    const prev = amounts[i - 1]
+    const curr = amounts[i]
+    if (prev > 0 && curr < 0) {
+      above[i] = 0
+      below[i - 1] = 0
+    } else if (prev < 0 && curr > 0) {
+      below[i] = 0
+      above[i - 1] = 0
+    }
+  }
+
+  pnlChart.setOption(
+    {
+      animationDuration: 400,
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: '#fff',
+        borderColor: '#e0e3eb',
+        textStyle: { color: '#131722', fontSize: 12 },
+        formatter: (params) => {
+          const index = params[0]?.dataIndex ?? 0
+          const item = items[index] || {}
+          const period = periodAmounts[index] ?? 0
+          const total = amounts[index] ?? 0
+          return `${item.date || labels[index] || ''}<br/>本期 ${period >= 0 ? '+' : ''}${moneyAxisFormatter(period)}<br/>累计 ${
+            total >= 0 ? '+' : ''
+          }${moneyAxisFormatter(total)}`
+        },
+      },
+      grid: {
+        left: compact ? 8 : 16,
+        right: compact ? 40 : 64,
+        top: 28,
+        bottom: compact ? 22 : 28,
+      },
+      xAxis: {
+        type: 'category',
+        data: labels,
+        boundaryGap: false,
+        axisTick: { show: false },
+        axisLine: axisLineStyle,
+        axisLabel: {
+          ...axisLabelStyle,
+          interval: Math.max(Math.floor(labels.length / (compact ? 4 : 8)), 0),
+        },
+      },
+      yAxis: {
+        type: 'value',
+        scale: true,
+        position: 'right',
+        splitLine: noSplitLine,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: { ...axisLabelStyle, formatter: moneyAxisFormatter },
+      },
+      series: [
+        {
+          name: '累计盈亏',
+          type: 'line',
+          data: above,
+          smooth: 0.25,
+          showSymbol: false,
+          connectNulls: false,
+          markLine: zeroMarkLine,
+          areaStyle: {
+            origin: 'auto',
+            color: 'rgba(38,166,154,0.22)',
+          },
+          lineStyle: { color: upColor, width: 2 },
+          itemStyle: { color: upColor },
+          endLabel:
+            lastAmount == null || lastAmount < 0 || compact
+              ? undefined
+              : {
+                  show: true,
+                  formatter: () => moneyAxisFormatter(lastAmount),
+                  color: '#fff',
+                  backgroundColor: lastColor,
+                  padding: [3, 6],
+                  borderRadius: 3,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  distance: 6,
+                },
+        },
+        {
+          name: '累计盈亏',
+          type: 'line',
+          data: below,
+          smooth: 0.25,
+          showSymbol: false,
+          connectNulls: false,
+          areaStyle: {
+            origin: 'auto',
+            color: 'rgba(239,83,80,0.22)',
+          },
+          lineStyle: { color: downColor, width: 2 },
+          itemStyle: { color: downColor },
+          endLabel:
+            lastAmount == null || lastAmount >= 0 || compact
+              ? undefined
+              : {
+                  show: true,
+                  formatter: () => moneyAxisFormatter(lastAmount),
+                  color: '#fff',
+                  backgroundColor: lastColor,
+                  padding: [3, 6],
+                  borderRadius: 3,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  distance: 6,
+                },
+        },
+      ],
+    },
+    true,
+  )
+}
+
+function onChartResize() {
+  pnlChart?.resize()
+  renderPnlChart()
+}
 
 function cellBackground(pnl) {
   if (pnl == null || pnl === '') return {}
@@ -395,6 +577,8 @@ async function load() {
     syncingCalendar = false
     if (granularity.value === 'day') await selectLatestDay()
     else await selectDefaultPeriod()
+    await nextTick()
+    renderPnlChart()
   } finally {
     loading.value = false
   }
@@ -436,6 +620,21 @@ function shiftCalendar(value, delta) {
 watch(calendarValue, (value) => {
   if (syncingCalendar) return
   onPanelChange(value)
+})
+
+watch(chartItems, async () => {
+  await nextTick()
+  renderPnlChart()
+})
+
+onMounted(() => {
+  window.addEventListener('resize', onChartResize)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', onChartResize)
+  pnlChart?.dispose()
+  pnlChart = null
 })
 
 load()
@@ -609,6 +808,14 @@ load()
         class="calendar-empty"
       />
     </a-spin>
+
+    <section v-if="chartItems.length" class="pnl-trend-card">
+      <div class="pnl-trend-heading">
+        <h3 class="pnl-trend-title">{{ chartTitle }}</h3>
+        <span class="pnl-trend-hint">累计盈亏</span>
+      </div>
+      <div ref="pnlChartRef" class="pnl-trend-chart" />
+    </section>
 
     <section v-if="selectedPeriod" class="daily-holdings-card">
       <div class="daily-holdings-header">
@@ -790,6 +997,39 @@ load()
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 12px 12px;
+}
+
+.pnl-trend-card {
+  margin-top: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px 10px;
+}
+
+.pnl-trend-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.pnl-trend-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pnl-trend-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pnl-trend-chart {
+  width: 100%;
+  height: 260px;
 }
 
 .pnl-calendar :deep(.ant-picker-calendar-header) {

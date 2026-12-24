@@ -26,17 +26,19 @@ const form = reactive({
   symbol: '',
   closing_time: defaultClosingTime(),
   fill_price: null,
-  qty: 1,
-  commission: 0,
+  qty: null,
+  commission: null,
   notes: '',
 })
 
 const cashSides = ['Deposit', 'Withdrawal', 'Dividend']
 const isCash = computed(() => cashSides.includes(form.side))
+const isBonus = computed(() => form.side === 'Bonus')
 const total = computed(() => {
   const qty = Number(form.qty || 0)
   const price = Number(form.fill_price || 0)
   const fee = Number(form.commission || 0)
+  if (isBonus.value) return 0
   if (isCash.value) return price
   if (form.side === 'Buy') return qty * price + fee
   return qty * price - fee
@@ -61,12 +63,12 @@ watch(
       const presetPrice = Number(preset.fill_price)
       const presetQty = Number(preset.qty)
       Object.assign(form, {
-        side: ['Buy', 'Sell'].includes(preset.side) ? preset.side : 'Buy',
+        side: ['Buy', 'Sell', 'Bonus', 'Dividend'].includes(preset.side) ? preset.side : 'Buy',
         symbol: preset.symbol || '',
         closing_time: defaultClosingTime(),
         fill_price: Number.isFinite(presetPrice) && presetPrice >= 0 ? presetPrice : null,
-        qty: Number.isFinite(presetQty) && presetQty > 0 ? presetQty : 1,
-        commission: 0,
+        qty: Number.isFinite(presetQty) && presetQty > 0 ? presetQty : null,
+        commission: null,
         notes: preset.notes || '',
       })
     }
@@ -100,13 +102,17 @@ async function save(addMore = false) {
     side: form.side,
     symbol: isCash.value && form.side !== 'Dividend' ? form.symbol || null : form.symbol || null,
     qty: form.qty ?? 0,
-    fill_price: form.fill_price ?? 0,
-    commission: form.commission ?? 0,
+    fill_price: isBonus.value ? 0 : (form.fill_price ?? 0),
+    commission: isBonus.value ? 0 : (form.commission ?? 0),
     closing_time: dayjs(form.closing_time).format('YYYY-MM-DDTHH:mm:ss'),
     notes: form.notes || null,
   }
-  if (['Buy', 'Sell'].includes(form.side) && !payload.symbol) {
+  if (['Buy', 'Sell', 'Bonus', 'Dividend'].includes(form.side) && !payload.symbol) {
     message.warning('请选择商品代码')
+    return
+  }
+  if (['Buy', 'Sell', 'Bonus'].includes(form.side) && !(Number(form.qty) > 0)) {
+    message.warning('请填写数量')
     return
   }
   saving.value = true
@@ -121,8 +127,8 @@ async function save(addMore = false) {
     emit('saved')
     if (addMore && !props.editRecord) {
       form.fill_price = null
-      form.qty = 1
-      form.commission = 0
+      form.qty = null
+      form.commission = null
       form.notes = ''
     } else {
       emit('update:open', false)
@@ -155,13 +161,15 @@ async function save(addMore = false) {
         { label: '入金', value: 'Deposit' },
         { label: '出金', value: 'Withdrawal' },
         { label: '股息', value: 'Dividend' },
+        { label: '送转', value: 'Bonus' },
       ]"
     />
     <a-form layout="vertical" >
-      <a-form-item v-if="!isCash || form.side === 'Dividend'" label="商品代码">
+      <a-form-item v-if="!isCash || form.side === 'Dividend' || isBonus" label="商品代码">
         <a-auto-complete
           v-model:value="form.symbol"
           :options="symbolOptions"
+          allow-clear
           placeholder="选择商品，如 NASDAQ:AAPL"
           style="width: 100%"
           popup-class-name="trade-symbol-dropdown"
@@ -188,13 +196,13 @@ async function save(addMore = false) {
           @change="onDateChange"
         />
       </a-form-item>
-      <a-form-item :label="isCash ? '金额' : '价格'">
+      <a-form-item v-if="!isBonus" :label="isCash ? '金额' : '价格'">
         <a-input-number v-model:value="form.fill_price" :min="0" :step="0.01" style="width: 100%" />
       </a-form-item>
       <a-form-item v-if="!isCash" label="数量">
         <a-input-number v-model:value="form.qty" :min="0" :step="0.0001" style="width: 100%" />
       </a-form-item>
-      <a-form-item v-if="!isCash" label="手续费">
+      <a-form-item v-if="!isCash && !isBonus" label="手续费">
         <a-input-number v-model:value="form.commission" :min="0" :step="0.01" style="width: 100%" />
       </a-form-item>
       <a-form-item label="笔记">

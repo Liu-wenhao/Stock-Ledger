@@ -93,7 +93,7 @@ const tableScroll = computed(() => ({
       : subTab.value === 'closed'
         ? 687
         : 1180,
-  y: viewportWidth.value <= 560 ? undefined : tableScrollY.value,
+  y: viewportWidth.value <= 560 || subTab.value === 'positions' ? undefined : tableScrollY.value,
 }))
 const expandColumnWidth = computed(() => (viewportWidth.value > 560 ? 36 : 24))
 const pagination = reactive({
@@ -109,6 +109,7 @@ const tradeModalOpen = ref(false)
 const tradeModalLoading = ref(false)
 const tradeModalSymbol = ref('')
 const tradeModalPrice = ref(null)
+const tableSorter = ref(null)
 const symbolTrades = ref([])
 /** trade id -> true when this sell closed a cycle */
 const clearTradeIds = ref(new Set())
@@ -158,6 +159,7 @@ const SIDE_LABELS = {
   Buy: '买入',
   Sell: '卖出',
   Dividend: '股息',
+  Bonus: '送转',
   Deposit: '入金',
   Withdrawal: '出金',
 }
@@ -166,11 +168,13 @@ const SIDE_STEP_STATUS = {
   Buy: 'finish',
   Sell: 'error',
   Dividend: 'process',
+  Bonus: 'process',
 }
 
 let priceChart
 
 async function onTableChange(pag, _filters, sorter) {
+  tableSorter.value = sorter?.order ? sorter : null
   if (pag) {
     pagination.current = pag.current
     pagination.pageSize = pag.pageSize
@@ -259,7 +263,7 @@ async function openTradeHistory(record, cycle = null) {
 
     const filtered = [...rows]
       .filter((t) => {
-        if (!['Buy', 'Sell', 'Dividend'].includes(t.side)) return false
+        if (!['Buy', 'Sell', 'Dividend', 'Bonus'].includes(t.side)) return false
         if (!cycles) {
           // 持仓：仅当前未清仓周期
           const cycleStart = record.cycle_started_at
@@ -297,6 +301,8 @@ async function openTradeHistory(record, cycle = null) {
     }
 
     symbolTrades.value = filtered
+    await nextTick()
+    document.querySelector('.holdings-trade-modal .trade-steps')?.scrollTo(0, 0)
   } finally {
     tradeModalLoading.value = false
   }
@@ -311,6 +317,45 @@ function tradeStepTitle(t) {
   const base = `${SIDE_LABELS[t.side] || t.side}  ${formatMoney(t.fill_price, 'USD', 4).replace(/ [A-Z]{3}$/, '')} × ${formatQty(t.qty)}${ratio}`
   if (clearTradeIds.value.has(t.id)) return `${base}  · 清仓`
   return base
+}
+
+function orderedTradeRows() {
+  const rows = [...(data.value.items || [])]
+  const sorter = tableSorter.value
+  const compare = sorter?.column?.sorter
+  if (sorter?.order && typeof compare === 'function') {
+    const direction = sorter.order === 'descend' ? -1 : 1
+    rows.sort((a, b) => direction * compare(a, b))
+  }
+  return rows.filter((row) => toNumber(row.trade_count) > 0)
+}
+
+const tradeNeighbor = computed(() => {
+  const rows = orderedTradeRows()
+  const index = rows.findIndex((row) => row.symbol === tradeModalSymbol.value)
+  return {
+    index,
+    total: rows.length,
+    prev: index > 0 ? rows[index - 1] : null,
+    next: index >= 0 && index < rows.length - 1 ? rows[index + 1] : null,
+  }
+})
+
+function showAdjacentTrade(step) {
+  const target = step < 0 ? tradeNeighbor.value.prev : tradeNeighbor.value.next
+  if (!target || tradeModalLoading.value) return
+  openTradeHistory(target)
+}
+
+function onTradeModalKey(event) {
+  if (!tradeModalOpen.value) return
+  if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    showAdjacentTrade(-1)
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+    event.preventDefault()
+    showAdjacentTrade(1)
+  }
 }
 
 function goEditTrade(t) {
@@ -1418,11 +1463,11 @@ function armsPosition(ma20) {
 function armsTrinBadge(arms) {
   const trin = armsNumber(arms)
   if (trin == null || trin <= 0) return { text: '没有有效读数', tone: 'flat' }
-  if (trin < 0.45) return { text: '上涨侧平均成交显著偏高', tone: 'hot' }
-  if (trin < 0.9) return { text: '上涨侧平均成交偏高', tone: 'up' }
-  if (trin <= 1.1) return { text: '两侧平均成交接近', tone: 'flat' }
-  if (trin < 2) return { text: '下跌侧平均成交偏高', tone: 'down' }
-  return { text: '下跌侧平均成交显著偏高', tone: 'ice' }
+  if (trin < 0.45) return { text: '上涨侧显著偏高', tone: 'hot' }
+  if (trin < 0.9) return { text: '上涨侧偏高', tone: 'up' }
+  if (trin <= 1.1) return { text: '两侧成交接近', tone: 'flat' }
+  if (trin < 2) return { text: '下跌侧偏高', tone: 'down' }
+  return { text: '下跌侧显著偏高', tone: 'ice' }
 }
 
 function armsPanelVerdict(adRatio, arms, ma20, basis = '成交量') {
@@ -1493,11 +1538,154 @@ function armsPanelVerdict(adRatio, arms, ma20, basis = '成交量') {
 function avgAmountRatioHint(ratio) {
   if (ratio == null || !Number.isFinite(Number(ratio))) return null
   const value = Number(ratio)
-  if (value >= 2) return { tone: 'up', text: '涨侧平均成交显著偏高' }
-  if (value >= 1.3) return { tone: 'up', text: '涨侧平均成交偏高' }
-  if (value >= 0.85) return { tone: 'flat', text: '两侧平均成交接近' }
-  if (value >= 0.5) return { tone: 'down', text: '跌侧平均成交偏高' }
-  return { tone: 'down', text: '跌侧平均成交显著偏高' }
+  if (value >= 2) return { tone: 'up', text: '涨侧显著偏高' }
+  if (value >= 1.3) return { tone: 'up', text: '涨侧偏高' }
+  if (value >= 0.85) return { tone: 'flat', text: '两侧接近' }
+  if (value >= 0.5) return { tone: 'down', text: '跌侧偏高' }
+  return { tone: 'down', text: '跌侧显著偏高' }
+}
+
+function armsWidthOf(point) {
+  const value = armsNumber(point?.above_ma20)
+  return value != null && value >= 0 && value <= 100 ? value : null
+}
+
+function armsAverage(values) {
+  return values.reduce((sum, value) => sum + value, 0) / values.length
+}
+
+/** Trailing inputs for the signal rules, from the stored path and the paired index. */
+function armsSignalFeatures(plotted, focusIndex, indexHistory) {
+  const point = plotted[focusIndex]
+  if (!point) return null
+  const advancers = Number(point.advancers) || 0
+  const decliners = Number(point.decliners) || 0
+  const trinValue = armsNumber(point.arms)
+  const trin = trinValue != null && trinValue > 0 ? trinValue : null
+  const ma = armsWidthOf(point)
+  const prior = plotted.slice(0, focusIndex + 1)
+  const last10 = prior.slice(-10).map((item) => armsNumber(item.arms))
+  const trin10 = last10.length === 10 && last10.every((value) => value != null && value > 0) ? armsAverage(last10) : null
+  const before = prior.length >= 11 ? prior.slice(-11, -1).map(armsWidthOf).filter((value) => value != null) : []
+  const low10 = before.length ? Math.min(...before) : null
+  const back5 = prior.length >= 6 ? armsWidthOf(prior[prior.length - 6]) : null
+  const day = String(point.date).slice(0, 10)
+  const closes = (indexHistory || [])
+    .map((item) => ({ date: String(item.date).slice(0, 10), close: Number(item.close) }))
+    .filter((item) => Number.isFinite(item.close) && item.close > 0)
+    .sort((left, right) => left.date.localeCompare(right.date))
+  const at = closes.findIndex((item) => item.date === day)
+  const idxMa20 = at >= 19 ? armsAverage(closes.slice(at - 19, at + 1).map((item) => item.close)) : null
+  const idxClose = at >= 0 ? closes[at].close : null
+  return {
+    advancers,
+    decliners,
+    ad: decliners > 0 ? advancers / decliners : null,
+    trin,
+    ma,
+    trin10,
+    low10,
+    chg5: ma != null && back5 != null ? ma - back5 : null,
+    idxClose,
+    idxMa20,
+    idxAbove: idxMa20 == null ? null : idxClose > idxMa20,
+  }
+}
+
+function armsInWidth(x, low, high) {
+  return x.ma != null && (low == null || x.ma >= low) && (high == null || x.ma < high)
+}
+
+// Same ids and conditions as RULES in backend/app/services/breadth_signals.py.
+const ARMS_SIGNAL_RULES = {
+  thrust: (x) => x.ma != null && x.low10 != null && x.low10 < 20 && x.ma >= 60,
+  washout: (x) => armsInWidth(x, null, 15),
+  zone_15_30: (x) => armsInWidth(x, 15, 30),
+  zone_30_50: (x) => armsInWidth(x, 30, 50),
+  zone_50_70: (x) => armsInWidth(x, 50, 70),
+  zone_70_85: (x) => armsInWidth(x, 70, 85),
+  overheat: (x) => armsInWidth(x, 85, null),
+  weak_rally: (x) => x.ad != null && x.trin != null && x.ad >= 1.1 && x.trin < 0.9 && armsInWidth(x, null, 50),
+  strong_rally: (x) => x.ad != null && x.trin != null && x.ad >= 1.1 && x.trin < 0.9 && armsInWidth(x, 50, null),
+  weak_flush: (x) => x.ad != null && x.trin != null && x.ad <= 1 / 1.1 && x.trin > 1.1 && armsInWidth(x, null, 50),
+  trin_spike: (x) => x.trin != null && x.trin >= 2,
+  trin10_high: (x) => x.trin10 != null && x.trin10 > 1.2,
+  trin10_low: (x) => x.trin10 != null && x.trin10 < 0.8,
+  narrow_lead: (x) => x.idxAbove === true && armsInWidth(x, null, 50),
+  lagging_index: (x) => x.idxAbove === false && armsInWidth(x, 50, null),
+}
+
+const ARMS_TONE_ORDER = { down: 0, up: 1, flat: 2, thin: 3 }
+
+function armsMatchedSignals(features, study) {
+  if (!features || !study?.rules?.length) return []
+  return study.rules
+    .filter((rule) => ARMS_SIGNAL_RULES[rule.id]?.(features))
+    .sort((left, right) => (ARMS_TONE_ORDER[left.tone] ?? 9) - (ARMS_TONE_ORDER[right.tone] ?? 9))
+}
+
+function armsSigned(value, digits = 1) {
+  return `${value > 0 ? '+' : ''}${value.toFixed(digits)}`
+}
+
+/** Plain-language lines under the joint verdict. */
+function armsVerdictDetails(x, basis, indexName, matched) {
+  if (!x) return []
+  const lines = []
+  if (x.ad != null) {
+    const crowd = x.ad >= 3 ? '普涨' : x.ad >= 1.1 ? '上涨家数占优' : x.ad <= 1 / 3 ? '普跌' : x.ad <= 1 / 1.1 ? '下跌家数占优' : '涨跌家数接近'
+    lines.push({ label: '家数', text: `上涨 ${x.advancers} 家、下跌 ${x.decliners} 家，A/D ${x.ad.toFixed(2)}，${crowd}。` })
+  }
+  if (x.trin != null) {
+    let text = `TRIN ${x.trin.toFixed(2)}：上涨股的平均${basis}是下跌股的 ${(1 / x.trin).toFixed(2)} 倍`
+    text += x.trin < 0.9 ? '，资金更集中在上涨股。' : x.trin > 1.1 ? '，资金更集中在下跌股。' : '，两侧接近。'
+    if (x.trin10 != null) {
+      const lasting = x.trin10 > 1.2 ? '连续两周跌侧成交占优' : x.trin10 < 0.8 ? '连续两周涨侧成交占优' : '两周内没有一边持续占优'
+      text += `10 日均 ${x.trin10.toFixed(2)}，${lasting}。`
+    }
+    lines.push({ label: '成交', text })
+  }
+  if (x.ma != null) {
+    let text = `高于 MA20 占比 ${x.ma.toFixed(1)}%`
+    if (x.chg5 != null) {
+      const move = Math.abs(x.chg5) < 5 ? '基本持平' : x.chg5 > 0 ? '在扩散' : '在收缩'
+      text += `，比 5 个交易日前 ${armsSigned(x.chg5)} 个百分点，${move}`
+    }
+    if (x.low10 != null) text += `；前 10 个交易日最低 ${x.low10.toFixed(1)}%`
+    lines.push({ label: '宽度', text: `${text}。` })
+  }
+  if (x.idxMa20 != null && x.ma != null) {
+    const gap = (x.idxClose / x.idxMa20 - 1) * 100
+    const side = x.idxAbove ? '上方' : '下方'
+    let fit
+    if (x.idxAbove && x.ma >= 50) fit = '指数和多数个股同在均线上方，走势一致。'
+    else if (x.idxAbove) fit = '指数在均线上方，但多数个股还在下方，涨势集中在少数权重股。'
+    else if (x.ma >= 50) fit = '多数个股已站上均线，指数还没跟上。'
+    else fit = '指数和多数个股都在均线下方，走势一致偏弱。'
+    lines.push({ label: '指数', text: `${indexName} 在自身 MA20 ${side} ${armsSigned(gap, 2)}%。${fit}` })
+  }
+  const leaning = matched.filter((rule) => (rule.tone === 'up' || rule.tone === 'down') && rule.stable !== false)
+  if (leaning.length) {
+    const ups = leaning.filter((rule) => rule.tone === 'up')
+    const downs = leaning.filter((rule) => rule.tone === 'down')
+    const names = (rules) => rules.map((rule) => rule.label).join('、')
+    let text
+    if (ups.length && !downs.length) text = `命中的 ${names(ups)} 在历史上之后多偏涨。`
+    else if (downs.length && !ups.length) text = `命中的 ${names(downs)} 在历史上之后多偏跌。`
+    else text = `偏涨条件（${names(ups)}）和偏跌条件（${names(downs)}）同时出现，方向不清楚，先看哪一边先失效。`
+    lines.push({ label: '历史', text })
+  } else if (matched.length) {
+    lines.push({ label: '历史', text: '命中的条件在历史上都没有稳定的方向，下一步更多取决于新的读数。' })
+  }
+  return lines
+}
+
+function armsStudyCells(rule, study) {
+  return (study.horizons || []).map((horizon) => {
+    const cell = rule.stats?.[String(horizon)]
+    const base = study.baseline?.[String(horizon)]
+    return { horizon, cell: cell || null, base: base || null }
+  })
 }
 
 function buildArmsBoard(history, book, market, focusDate = null) {
@@ -1560,11 +1748,20 @@ function buildArmsBoard(history, book, market, focusDate = null) {
   const ma20 = widthValue != null && widthValue >= 0 && widthValue <= 100 ? widthValue : null
   const position = armsPosition(ma20)
   const basis = history?.basis || (market === 'us' ? '成交量' : '成交额')
-  const verdict = armsPanelVerdict(adRatio, arms, ma20, basis)
   const net = advancers - decliners
   const dayKey = String(source.date).slice(0, 10)
   const preferredIndex =
     ARMS_PAIR_INDEX[live?.key || history?.book || ''] || index?.name || ARMS_INDEX[market] || ''
+  const signalStudy = history?.book && live?.key && history.book !== live.key ? null : history?.signals || null
+  const features = armsSignalFeatures(plotted, focusIndex, index?.history)
+  const matchedSignals = armsMatchedSignals(features, signalStudy).map((rule) => ({
+    ...rule,
+    cells: armsStudyCells(rule, signalStudy),
+  }))
+  const verdict = armsPanelVerdict(adRatio, arms, ma20, basis)
+  if (verdict) {
+    verdict.details = armsVerdictDetails(features, basis, index?.name || preferredIndex || '指数', matchedSignals)
+  }
   return {
     ready: true,
     key: live?.key || history?.book || '',
@@ -1594,6 +1791,8 @@ function buildArmsBoard(history, book, market, focusDate = null) {
     position,
     trin: armsTrinBadge(arms),
     verdict,
+    signalStudy,
+    matchedSignals,
     plotted,
     trinLeft: armsPointer(arms),
     sessionDate: dayKey,
@@ -1730,7 +1929,7 @@ const armsChartMeta = computed(() => {
   return {
     mode: 'single',
     title: `近 20 日对照（主图：${indexName} vs % Above MA20 | 副图：单日 TRIN + MA5）`,
-    hint: '紫色柱代表单日 TRIN ≥ 2.0，只表示跌侧平均成交偏高，不代表已见底；灰虚线为 TRIN MA5。鼠标移到某一天，上方读数和联合解读会跟着变。',
+    hint: '紫色柱代表单日 TRIN ≥ 2.0，只表示跌侧偏高，不代表已见底；灰虚线为 TRIN MA5。鼠标移到某一天，上方读数和联合解读会跟着变。',
   }
 })
 
@@ -2051,7 +2250,7 @@ function renderArmsChart(retry = 0) {
             silent: true,
             data: [
               { yAxis: 1, lineStyle: { color: '#94a3b8', width: 1 }, label: { formatter: '1.0 多空均衡', color: tone.axis, fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
-              { yAxis: 2, lineStyle: { color: '#a855f7', type: 'dashed', width: 1 }, label: { formatter: '2.0 跌侧平均偏高', color: '#7c3aed', fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
+              { yAxis: 2, lineStyle: { color: '#a855f7', type: 'dashed', width: 1 }, label: { formatter: '2.0 跌侧偏高', color: '#7c3aed', fontSize: 10, position: narrow ? 'insideStartTop' : 'insideEndTop' } },
               ...(focusIndex >= 0
                 ? [{ xAxis: labels[focusIndex], lineStyle: { color: tone.axis, type: 'dashed', width: 1.2 }, label: { show: false } }]
                 : []),
@@ -2519,6 +2718,9 @@ function trendTradeText(trade) {
   if (trade.side === 'Dividend') {
     const amount = Number(trade.qty) === 0 ? Number(trade.fill_price) : Number(trade.qty) * Number(trade.fill_price)
     return `分红 ${adviceNum(amount, 4)}`
+  }
+  if (trade.side === 'Bonus') {
+    return `送转 ${formatQty(trade.qty)}`
   }
   return `${trade.side === 'Buy' ? '实际买入' : '实际卖出'} ${adviceNum(trade.fill_price, 4)} × ${formatQty(trade.qty)}`
 }
@@ -3620,9 +3822,7 @@ const targetPnlPlan = computed(() => {
   }
 })
 
-const positionsSummary = computed(() => {
-  // 当前持仓行合计；% = 盈亏合计 / 成本值合计。
-  const items = data.value.items || []
+function summarizePositions(items) {
   const sumKey = (key) => items.reduce((acc, row) => acc + toNumber(row[key]), 0)
   const pnl = sumKey('total_pnl')
   const costBasis = sumKey('cost_basis')
@@ -3631,12 +3831,23 @@ const positionsSummary = computed(() => {
     trade_count: sumKey('trade_count'),
     allocation: sumKey('allocation'),
     quantity: sumKey('quantity'),
-    cost_basis: sumKey('cost_basis'),
+    cost_basis: costBasis,
     market_value: marketValue,
     total_pnl: pnl,
     total_pnl_percent: costBasis > 0 ? (pnl / costBasis) * 100 : 0,
     breakeven_percent:
       marketValue > 0 ? (costBasis > marketValue ? (costBasis / marketValue - 1) * 100 : 0) : null,
+  }
+}
+
+const positionsSummary = computed(() => {
+  // 汇总是投资组合，只含股票。债券另计，不占组合的仓位比例。
+  const items = data.value.items || []
+  const bonds = items.filter((row) => row.asset_class === 'bond')
+  return {
+    ...summarizePositions(items.filter((row) => row.asset_class !== 'bond')),
+    bond: summarizePositions(bonds),
+    bond_count: bonds.length,
   }
 })
 
@@ -3678,36 +3889,43 @@ const cumulativeSummary = computed(() => {
 // 每张表的汇总行只有这一份定义：表格的 #summary 和"下载图片"都读它，
 // 省得两边各写一遍再走岔（单元格顺序必须严格等于上面列数组的顺序，
 // 展开列占位不在这里，由模板自己补）。
-const positionsSummaryCells = computed(() => [
-  { text: '汇总', strong: true }, // 商品代码
-  { text: String(positionsSummary.value.trade_count), align: 'right' }, // 交易笔数
-  { text: formatPct(positionsSummary.value.allocation).replace('+', ''), align: 'right' }, // 分配 %
-  { text: formatQty(positionsSummary.value.quantity), align: 'right' }, // 数量
+function positionSummaryCells(label, stats) {
+  return [
+  { text: label, strong: true }, // 商品代码
+  { text: String(stats.trade_count), align: 'right' }, // 交易笔数
+  { text: label === '债券' ? '—' : formatPct(stats.allocation).replace('+', ''), align: 'right' }, // 分配 %
+  { text: formatQty(stats.quantity), align: 'right' }, // 数量
   { text: '—', align: 'right' }, // 平均价格是各标的自己的价格，合计无意义
   { text: '—', align: 'right' }, // 价格同上
   { text: '—', align: 'right' }, // 止损价格按个股计算
   { text: '—', align: 'right' }, // 仓位按个股设置
-  { text: formatMoney(positionsSummary.value.cost_basis), align: 'right' }, // 成本值
-  { text: formatMoney(positionsSummary.value.market_value), align: 'right' }, // 值
-  // 累计盈亏
+  { text: formatMoney(stats.cost_basis), align: 'right' }, // 成本值
+  { text: formatMoney(stats.market_value), align: 'right' }, // 值
   {
-    text: formatMoney(positionsSummary.value.total_pnl),
-    tone: pnlClass(positionsSummary.value.total_pnl),
+    text: formatMoney(stats.total_pnl),
+    tone: pnlClass(stats.total_pnl),
     align: 'right',
   },
   {
-    text: breakevenText(positionsSummary.value.breakeven_percent),
-    tone: positionsSummary.value.breakeven_percent > 0 ? 'pnl-down' : '',
+    text: breakevenText(stats.breakeven_percent),
+    tone: stats.breakeven_percent > 0 ? 'pnl-down' : '',
     align: 'right',
   },
-  // 累计盈亏 %
   {
-    text: formatPct(positionsSummary.value.total_pnl_percent),
-    tone: pnlClass(positionsSummary.value.total_pnl_percent),
+    text: formatPct(stats.total_pnl_percent),
+    tone: pnlClass(stats.total_pnl_percent),
     align: 'right',
   },
   { text: '', align: 'center' }, // 操作
-])
+  ]
+}
+
+const positionsSummaryCells = computed(() => positionSummaryCells('汇总', positionsSummary.value))
+
+const assetClassSummaryRows = computed(() => {
+  if (!positionsSummary.value.bond_count) return []
+  return [positionSummaryCells('债券', positionsSummary.value.bond)]
+})
 
 const cumulativeSummaryCells = computed(() => [
   { text: '汇总', strong: true }, // 商品代码
@@ -3774,7 +3992,7 @@ const positionImageCells = {
   symbol: imageSymbol,
   signals: (r) => imageSignals(r),
   trade_count: (r) => String(r.trade_count ?? 0),
-  allocation: (r) => formatPct(r.allocation).replace('+', ''),
+  allocation: (r) => (r.asset_class === 'bond' ? '—' : formatPct(r.allocation).replace('+', '')),
   quantity: (r) => formatQty(r.quantity),
   avg_price: (r) => imagePrice(r.avg_price),
   last_price: (r) => imagePriceCell(r.last_price, r.day_change_percent),
@@ -3877,8 +4095,13 @@ function onViewportResize() {
 watch(subTab, () => {
   sortState.field = null
   sortState.order = null
+  tableSorter.value = null
   pagination.current = 1
   load()
+})
+watch(tradeModalOpen, (open) => {
+  if (open) window.addEventListener('keydown', onTradeModalKey)
+  else window.removeEventListener('keydown', onTradeModalKey)
 })
 watch(stopModalRecord, (record) => {
   if (stopModalOpen.value && !record) stopModalOpen.value = false
@@ -3945,6 +4168,7 @@ onUnmounted(() => {
   holdingsLoadToken += 1
   window.clearInterval(holdingStopTimer)
   window.removeEventListener('resize', onViewportResize)
+  window.removeEventListener('keydown', onTradeModalKey)
   disposePriceChart()
   disposeSentimentChart()
   disposeTrendChart()
@@ -4571,7 +4795,7 @@ onUnmounted(() => {
             </a>
             <span v-else>0</span>
           </template>
-          <template v-else-if="column.key === 'allocation'">{{ formatPct(record.allocation).replace('+', '') }}</template>
+          <template v-else-if="column.key === 'allocation'">{{ record.asset_class === 'bond' ? '—' : formatPct(record.allocation).replace('+', '') }}</template>
           <template v-else-if="column.key === 'quantity'">{{ formatQty(record.quantity) }}</template>
           <template v-else-if="column.key === 'last_price'">
             <span v-if="record.last_price == null">—</span>
@@ -4652,10 +4876,13 @@ onUnmounted(() => {
         </template>
         <template v-if="subTab === 'positions'" #summary>
           <a-table-summary fixed>
-            <a-table-summary-row class="holdings-summary-row">
-              <!-- 持仓表没有展开列，汇总内容按 positionsSummaryCells 的顺序直接铺 -->
+            <a-table-summary-row
+              v-for="(row, rowIndex) in [positionsSummaryCells, ...assetClassSummaryRows]"
+              :key="rowIndex"
+              class="holdings-summary-row"
+            >
               <a-table-summary-cell
-                v-for="(cell, i) in positionsSummaryCells"
+                v-for="(cell, i) in row"
                 :key="i"
                 :index="i"
                 :align="cell.align"
@@ -4751,7 +4978,7 @@ onUnmounted(() => {
               <article>
                 <div class="arms-card-head">
                   <h3>阿姆士指数 <small>(Arms Index / TRIN)</small></h3>
-                  <span class="arms-tag is-reverse">平均成交结构</span>
+                  <span class="arms-tag is-reverse">成交结构</span>
                   <em :class="`is-${col.board.trin.tone}`">{{ col.board.trin.text }}</em>
                 </div>
                 <div class="arms-card-main">
@@ -4776,24 +5003,28 @@ onUnmounted(() => {
                     </em>
                   </div>
                 </div>
-                <div class="arms-gauge-scale">
-                  <span>0.2 涨侧极高</span>
-                  <span>0.6 涨侧偏高</span>
-                  <span>1.0 平均成交接近</span>
-                  <span>1.6 跌侧偏高</span>
-                  <span class="is-panic">2.0+ 跌侧极高</span>
+                <div class="arms-ratio-scale">
+                  <p class="arms-scale-title">
+                    {{ col.board.basis === '成交量' ? '涨跌均量比' : '涨跌均额比' }}（右上角，越高涨侧越强）
+                  </p>
+                  <span>≥2.0 涨侧显著偏高</span>
+                  <span>≥1.3 涨侧偏高</span>
+                  <span>≈1.0 两侧接近</span>
+                  <span>≤0.77 跌侧偏高</span>
+                  <span>≤0.5 跌侧显著偏高</span>
                 </div>
                 <div class="arms-gauge">
                   <i class="is-one"></i>
                   <i class="is-two"></i>
                   <b :style="{ left: col.board.trinLeft }"></b>
                 </div>
-                <div class="arms-ratio-scale">
-                  <span>≥2.0 涨侧平均显著偏高</span>
-                  <span>≥1.3 涨侧平均偏高</span>
-                  <span>≈1.0 两侧接近</span>
-                  <span>≤0.77 跌侧平均偏高</span>
-                  <span>≤0.5 跌侧平均显著偏高</span>
+                <p class="arms-scale-title">TRIN（越低涨侧越强）</p>
+                <div class="arms-gauge-scale">
+                  <span>0.2 涨侧极高</span>
+                  <span>0.6 涨侧偏高</span>
+                  <span>1.0 成交接近</span>
+                  <span>1.6 跌侧偏高</span>
+                  <span class="is-panic">2.0+ 跌侧极高</span>
                 </div>
               </article>
             </section>
@@ -4807,9 +5038,103 @@ onUnmounted(() => {
               <strong>{{ armsVerdictBoard.verdict.title }}</strong>
             </p>
             <span>{{ armsVerdictBoard.verdict.desc }}</span>
+            <ul v-if="armsVerdictBoard.verdict.details?.length" class="arms-synergy-details">
+              <li v-for="item in armsVerdictBoard.verdict.details" :key="item.label">
+                <b>{{ item.label }}</b>
+                <span>{{ item.text }}</span>
+              </li>
+            </ul>
           </div>
         </section>
-        <p class="sentiment-note">这是同日读数的描述性规则，不是回测或统计交叉验证。TRIN 比较两侧平均成交，不代表资金净流入或净流出；美股按成交股数、A 股按成交额自算，阈值未做分市场校准。缺少 MA20 占比时，只展示已有读数，不给联合结论。</p>
+        <section v-if="armsVerdictBoard?.signalStudy" class="arms-signals">
+          <header>
+            <h3>历史同类情形</h3>
+            <span>
+              对照{{ armsVerdictBoard.signalStudy.index_name }} · {{ armsVerdictBoard.signalStudy.start }} 至
+              {{ armsVerdictBoard.signalStudy.end }} · {{ armsVerdictBoard.signalStudy.days }} 个交易日
+            </span>
+          </header>
+          <p v-if="!armsVerdictBoard.matchedSignals.length" class="sentiment-note">
+            这一天没有命中任何条件（MA20 占比或 TRIN 缺失时无法判断）。
+          </p>
+          <div
+            v-for="rule in armsVerdictBoard.matchedSignals"
+            :key="rule.id"
+            class="arms-signal"
+            :class="`is-${rule.tone}`"
+          >
+            <div class="arms-signal-head">
+              <strong>{{ rule.label }}</strong>
+              <em>{{ rule.verdict }}</em>
+              <small>
+                {{ rule.days }} 天 / {{ rule.episodes }} 段{{
+                  rule.stable === true ? ' · 前后两段同向' : rule.stable === false ? ' · 前后两段不一致，参考性弱' : ''
+                }}
+              </small>
+            </div>
+            <p>{{ rule.condition }}</p>
+            <div class="arms-signal-cells">
+              <span v-for="item in rule.cells" :key="item.horizon">
+                {{ item.horizon }} 日后
+                <template v-if="item.cell">
+                  <b :class="item.cell.mean >= 0 ? 'is-up' : 'is-down'">{{ armsSigned(item.cell.mean, 2) }}%</b>
+                  上涨 {{ item.cell.win.toFixed(0) }}%
+                  <i v-if="item.base">（全部 {{ armsSigned(item.base.mean, 2) }}% / {{ item.base.win.toFixed(0) }}%）</i>
+                </template>
+                <template v-else>—</template>
+              </span>
+            </div>
+          </div>
+          <details class="arms-signal-all">
+            <summary>全部条件的历史表现</summary>
+            <table>
+              <thead>
+                <tr>
+                  <th>条件</th>
+                  <th v-for="h in armsVerdictBoard.signalStudy.horizons" :key="h">{{ h }} 日均值 / 上涨</th>
+                  <th>天 / 段</th>
+                  <th>倾向</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>全部交易日</td>
+                  <td v-for="h in armsVerdictBoard.signalStudy.horizons" :key="h">
+                    <template v-if="armsVerdictBoard.signalStudy.baseline?.[String(h)]">
+                      {{ armsSigned(armsVerdictBoard.signalStudy.baseline[String(h)].mean, 2) }}% /
+                      {{ armsVerdictBoard.signalStudy.baseline[String(h)].win.toFixed(0) }}%
+                    </template>
+                  </td>
+                  <td>{{ armsVerdictBoard.signalStudy.days }}</td>
+                  <td>基准</td>
+                </tr>
+                <tr
+                  v-for="rule in armsVerdictBoard.signalStudy.rules"
+                  :key="rule.id"
+                  :class="{ 'is-hit': armsVerdictBoard.matchedSignals.some((hit) => hit.id === rule.id) }"
+                >
+                  <td :title="rule.condition">{{ rule.label }}</td>
+                  <td v-for="h in armsVerdictBoard.signalStudy.horizons" :key="h">
+                    <template v-if="rule.stats?.[String(h)]">
+                      {{ armsSigned(rule.stats[String(h)].mean, 2) }}% / {{ rule.stats[String(h)].win.toFixed(0) }}%
+                    </template>
+                    <template v-else>—</template>
+                  </td>
+                  <td>{{ rule.days }} / {{ rule.episodes }}</td>
+                  <td :class="`is-${rule.tone}`">
+                    {{ rule.verdict }}{{ rule.stable === false ? '（不稳定）' : '' }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+          <p class="sentiment-note">
+            均值是该条件出现后指数 5/10/20 个交易日的涨跌幅，“上涨”是其中收涨的比例，括号里是所有交易日的同口径数值，用来判断是否真的比平常强或弱。
+            连续多天命中同一条件会被重复计入，“段”是相隔 5 个交易日以上才算新的一段，段数少时偶然性大。
+            “前后两段同向”指把样本按时间切成两半后方向一致。这是历史统计，不是预测，也没有扣除交易成本。
+          </p>
+        </section>
+        <p class="sentiment-note">联合解读是同日读数的描述；历史倾向见上方统计。TRIN 比较两侧平均成交，不代表资金净流入或净流出；美股按成交股数、A 股按成交额自算。缺少 MA20 占比时，只展示已有读数，不给联合结论。</p>
         <section class="arms-chart-card">
           <div class="arms-chart-head">
             <div>
@@ -4842,7 +5167,7 @@ onUnmounted(() => {
               <template v-else>
                 <span><i class="is-index"></i>{{ armsDisplayBoard.indexName || '大盘指数' }}</span>
                 <span><i class="is-ratio"></i>% Above MA20</span>
-                <span><i class="is-panic"></i>TRIN≥2.0 跌侧平均成交偏高</span>
+                <span><i class="is-panic"></i>TRIN≥2.0 跌侧偏高</span>
                 <span><i class="is-full-ma5"></i>TRIN MA5</span>
               </template>
             </div>
@@ -5318,6 +5643,25 @@ onUnmounted(() => {
           </a-step>
         </a-steps>
       </a-spin>
+      <div class="trade-switch">
+        <a-button
+          size="small"
+          :disabled="!tradeNeighbor.prev || tradeModalLoading"
+          @click="showAdjacentTrade(-1)"
+        >
+          上一只<span v-if="tradeNeighbor.prev"> {{ tickerOf(tradeNeighbor.prev.symbol) }}</span>
+        </a-button>
+        <span class="trade-switch-pos">
+          {{ tradeNeighbor.index >= 0 ? tradeNeighbor.index + 1 : '—' }} / {{ tradeNeighbor.total }}
+        </span>
+        <a-button
+          size="small"
+          :disabled="!tradeNeighbor.next || tradeModalLoading"
+          @click="showAdjacentTrade(1)"
+        >
+          <span v-if="tradeNeighbor.next">{{ tickerOf(tradeNeighbor.next.symbol) }} </span>下一只
+        </a-button>
+      </div>
     </a-modal>
 
     <a-modal
@@ -5353,6 +5697,27 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
+
+.trade-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.trade-switch :deep(.ant-btn) {
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trade-switch-pos {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 
 .trade-count-link {
   color: #2962ff;
@@ -6354,10 +6719,18 @@ onUnmounted(() => {
   color: var(--muted);
 }
 
-.arms-ratio-scale {
+.arms-gauge + .arms-scale-title {
   margin-top: 10px;
   padding-top: 8px;
   border-top: 1px dashed #e2e8f0;
+}
+
+.arms-scale-title {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
 }
 
 .arms-gauge-scale .is-panic {
@@ -6491,6 +6864,163 @@ onUnmounted(() => {
   align-items: flex-start;
   gap: 12px;
   padding: 14px 16px;
+}
+
+.arms-synergy-details {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.arms-synergy-details li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.arms-synergy-details b {
+  flex: 0 0 auto;
+  min-width: 30px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.arms-signals {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.arms-signals header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.arms-signals h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.arms-signals header span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.arms-signal {
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-left-width: 3px;
+  border-radius: 8px;
+  background: var(--chip);
+}
+
+.arms-signal.is-up { border-left-color: #10b981; }
+.arms-signal.is-down { border-left-color: #ef4444; }
+
+.arms-signal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.arms-signal-head strong {
+  color: var(--text);
+  font-size: 13px;
+}
+
+.arms-signal-head em {
+  font-size: 12px;
+  font-style: normal;
+  font-weight: 650;
+  color: var(--muted);
+}
+
+.arms-signal.is-up .arms-signal-head em { color: #10b981; }
+.arms-signal.is-down .arms-signal-head em { color: #f87171; }
+
+.arms-signal-head small {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.arms-signal p {
+  margin: 4px 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.arms-signal-cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.arms-signal-cells b { font-weight: 650; }
+.arms-signal-cells b.is-up { color: #10b981; }
+.arms-signal-cells b.is-down { color: #f87171; }
+
+.arms-signal-cells i {
+  color: var(--muted);
+  font-style: normal;
+}
+
+.arms-signal-all summary {
+  cursor: pointer;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.arms-signal-all table {
+  width: 100%;
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.arms-signal-all th,
+.arms-signal-all td {
+  padding: 5px 8px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.arms-signal-all th:first-child,
+.arms-signal-all td:first-child {
+  text-align: left;
+}
+
+.arms-signal-all th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.arms-signal-all tr.is-hit td {
+  background: rgba(59, 130, 246, 0.08);
+  font-weight: 650;
+}
+
+.arms-signal-all td.is-up { color: #10b981; }
+.arms-signal-all td.is-down { color: #f87171; }
+.arms-signal-all td.is-thin { color: var(--muted); }
+
+.arms-signal-all {
+  overflow-x: auto;
 }
 
 .arms-synergy-icon {

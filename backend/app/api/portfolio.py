@@ -27,6 +27,8 @@ from app.schemas.portfolio import (
     PositionLimitUpdate,
     HoldingsAdvice,
     IndicatorHistory,
+    PositionAssetClassOut,
+    PositionAssetClassUpdate,
     PositionSleeveOut,
     PositionSleeveUpdate,
     PositionStopOut,
@@ -38,10 +40,11 @@ from app.schemas.portfolio import (
     StrategyResponse,
     BacktestCandlesResponse,
     BacktestResponse,
+    BacktestSymbolsResponse,
     BacktestValidationResponse,
 )
 from app.services import benchmarks, ledger, review
-from app.services.ak_backtest import backtest_candles, engine_source, run_book_backtest
+from app.services.ak_backtest import backtest_candles, engine_source, list_backtest_symbols, run_book_backtest
 from app.services.backtest_quality import BacktestOptions
 from app.services.backtest_validation import ValidationSettings, run_rolling_validation
 from app.services.indicator_trades import attach_trade_history
@@ -362,6 +365,23 @@ def _position_stop_empty(row: PositionStop) -> bool:
     )
 
 
+@router.put("/holdings/asset-class", response_model=PositionAssetClassOut)
+def update_holding_asset_class(payload: PositionAssetClassUpdate, db: Session = Depends(get_db)):
+    """Mark a symbol as a stock or a bond. New names stay stocks until changed."""
+    from app.models.entities import SymbolMeta
+    from app.services.market import ensure_symbol_meta
+
+    symbol = (payload.symbol or "").strip().upper()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="缺少商品代码")
+    row = db.query(SymbolMeta).filter(SymbolMeta.symbol == symbol).one_or_none()
+    if row is None:
+        row = ensure_symbol_meta(db, symbol)
+    row.asset_class = payload.asset_class
+    db.commit()
+    return PositionAssetClassOut(symbol=symbol, asset_class=payload.asset_class)
+
+
 @router.put("/holdings/sleeve", response_model=PositionSleeveOut)
 def update_holding_sleeve(payload: PositionSleeveUpdate, db: Session = Depends(get_db)):
     """Mark a held name as core or satellite. Core holds at most 3 names, satellite at most 5."""
@@ -552,21 +572,42 @@ def trading_strategy_engine():
     return {"engine_code": engine_source()}
 
 
+def _parse_backtest_symbols(symbols: str | None) -> list[str] | None:
+    if symbols is None:
+        return None
+    items = list(dict.fromkeys(item.strip().upper() for item in symbols.split(",") if item.strip()))
+    if not items:
+        raise HTTPException(status_code=422, detail="请至少选择一只回测标的")
+    return items
+
+
+@router.get("/analysis/backtest/symbols", response_model=BacktestSymbolsResponse)
+def analysis_backtest_symbols(db: Session = Depends(get_db)):
+    """Eligible held and closed symbols for backtest and rolling validation."""
+    market = current_market()
+    return {"market": market, "items": list_backtest_symbols(db, market)}
+
+
 @router.get("/analysis/backtest", response_model=BacktestResponse)
 def analysis_backtest(
     start: date | None = Query(None),
     end: date | None = Query(None),
-    execution: Literal["next_open", "current_close"] = Query("next_open"),
+    execution: Literal["next_open", "current_close"] = Query("current_close"),
     risk_free_rate_pct: float = Query(0, ge=-5, le=30),
     slippage_multiplier: float = Query(1, ge=1, le=5),
+    symbols: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
     """Read-only AKQuant replay of fixed rules, separate from ledger P&L."""
     if start and end and start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    selected = _parse_backtest_symbols(symbols)
     try:
         options = BacktestOptions(execution, risk_free_rate_pct, slippage_multiplier)
-        return run_book_backtest(db, current_market(), start, end, options=options)
+        kwargs = {"options": options}
+        if selected is not None:
+            kwargs["symbols"] = selected
+        return run_book_backtest(db, current_market(), start, end, **kwargs)
     except ValueError as exception:
         raise HTTPException(status_code=422, detail=str(exception)) from exception
 
@@ -580,16 +621,21 @@ def analysis_backtest_validation(
     holdout_sessions: int = Query(63, ge=20, le=252),
     min_closed_cycles: int = Query(20, ge=5, le=500),
     risk_free_rate_pct: float = Query(0, ge=-5, le=30),
+    symbols: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
     """Manual fixed-rule rolling validation; never fits or activates strategies."""
     if start and end and start > end:
         raise HTTPException(status_code=400, detail="开始日期不能晚于结束日期")
+    selected = _parse_backtest_symbols(symbols)
     try:
         settings = ValidationSettings(
             train_sessions, test_sessions, holdout_sessions, min_closed_cycles, risk_free_rate_pct,
         )
-        return run_rolling_validation(db, current_market(), start, end, settings=settings)
+        kwargs = {"settings": settings}
+        if selected is not None:
+            kwargs["symbols"] = selected
+        return run_rolling_validation(db, current_market(), start, end, **kwargs)
     except ValueError as exception:
         raise HTTPException(status_code=422, detail=str(exception)) from exception
 

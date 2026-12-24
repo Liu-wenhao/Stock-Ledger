@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 class PortfolioSummary(BaseModel):
     portfolio_value: Decimal
     holdings_value: Decimal = Decimal("0")
+    bond_value: Decimal = Decimal("0")
+    bond_pnl: Decimal = Decimal("0")
     cash: Decimal
     unrealized_pnl: Decimal
     unrealized_pnl_percent: Decimal
@@ -27,6 +29,7 @@ class PortfolioSummary(BaseModel):
 class HoldingRow(BaseModel):
     symbol: str
     name: str | None = None
+    asset_class: Literal["stock", "bond"] = "stock"
     logo_url: str | None = None
     exchange: str | None = None
     currency: str | None = None
@@ -121,6 +124,16 @@ class PositionLimitUpdate(BaseModel):
     symbol: str
     target_qty: Decimal | None = None
     max_buy_amount: Decimal | None = None
+
+
+class PositionAssetClassUpdate(BaseModel):
+    symbol: str
+    asset_class: Literal["stock", "bond"]
+
+
+class PositionAssetClassOut(BaseModel):
+    symbol: str
+    asset_class: Literal["stock", "bond"]
 
 
 class PositionSleeveUpdate(BaseModel):
@@ -599,7 +612,7 @@ class AdviceMark(BaseModel):
 
 class IndicatorTrade(BaseModel):
     id: int
-    side: Literal["Buy", "Sell", "Dividend"]
+    side: Literal["Buy", "Sell", "Dividend", "Bonus"]
     qty: float
     fill_price: float
     commission: float = 0
@@ -744,12 +757,41 @@ class BreadthHistoryPoint(BaseModel):
     above_ma20: float | None = None
 
 
+class BreadthSignalCell(BaseModel):
+    n: int
+    mean: float
+    win: float
+
+
+class BreadthSignalRule(BaseModel):
+    id: str
+    label: str
+    condition: str
+    days: int
+    episodes: int
+    stats: dict[str, BreadthSignalCell | None] = Field(default_factory=dict)
+    tone: str
+    verdict: str
+    stable: bool | None = None
+
+
+class BreadthSignalStudy(BaseModel):
+    index_name: str
+    start: str
+    end: str
+    days: int
+    horizons: list[int] = Field(default_factory=list)
+    baseline: dict[str, BreadthSignalCell | None] = Field(default_factory=dict)
+    rules: list[BreadthSignalRule] = Field(default_factory=list)
+
+
 class BreadthHistory(BaseModel):
     book: str = ""
     universe: str
     basis: str
     note: str = ""
     points: list[BreadthHistoryPoint] = Field(default_factory=list)
+    signals: BreadthSignalStudy | None = None
 
 
 class CnActivityBucket(BaseModel):
@@ -1059,7 +1101,7 @@ class BacktestResponse(BaseModel):
     engine: str = "AKQuant"
     market: str
     currency: str = "USD"
-    execution: Literal["next_open", "current_close"] = "next_open"
+    execution: Literal["next_open", "current_close"] = "current_close"
     risk_free_rate_pct: float = 0
     slippage_multiplier: float = 1
     warmup_bars: int = 120
@@ -1160,3 +1202,14 @@ class BacktestValidationResponse(BaseModel):
     folds: list[BacktestValidationFold] = Field(default_factory=list)
     holdout: BacktestValidationHoldout | None = None
     summary: BacktestValidationSummary
+
+
+class BacktestSymbolOption(BaseModel):
+    symbol: str
+    name: str = ""
+    held: bool = True
+
+
+class BacktestSymbolsResponse(BaseModel):
+    market: str
+    items: list[BacktestSymbolOption] = Field(default_factory=list)

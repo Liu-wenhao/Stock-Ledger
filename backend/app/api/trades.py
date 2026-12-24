@@ -10,7 +10,7 @@ from app.models.entities import DailyNav, SymbolMeta, Trade
 from app.schemas.trade import TradeCreate, TradeImportResult, TradeOut, TradeUpdate
 from app.services.csv_io import export_csv, import_csv
 from app.services.market import ensure_symbol_meta
-from app.services.market_scope import in_market
+from app.services.market_scope import in_market, market_currency
 
 router = APIRouter(prefix="/api/trades", tags=["trades"])
 settings = get_settings()
@@ -24,7 +24,18 @@ def _trade_total(t: Trade) -> Decimal:
         return qty * price + commission
     if t.side == "Sell":
         return qty * price - commission
+    if t.side == "Bonus":
+        return Decimal("0")
     return price
+
+
+def _assign_cash_book(trade: Trade) -> None:
+    """Blank deposits and withdrawals belong to the market tab that saved them."""
+    if trade.side not in {"Deposit", "Withdrawal"}:
+        return
+    if (trade.symbol or "").strip():
+        return
+    trade.symbol = market_currency()
 
 
 def _to_out(db: Session, t: Trade) -> TradeOut:
@@ -59,7 +70,7 @@ def list_trades(
     if side_group == "trades":
         query = query.filter(Trade.side.in_(["Buy", "Sell", "Deposit", "Withdrawal"]))
     elif side_group == "dividends":
-        query = query.filter(Trade.side == "Dividend")
+        query = query.filter(Trade.side.in_(["Dividend", "Bonus"]))
     if side:
         query = query.filter(Trade.side == side)
     if symbol:
@@ -75,6 +86,7 @@ def list_trades(
 @router.post("", response_model=TradeOut)
 def create_trade(payload: TradeCreate, db: Session = Depends(get_db)):
     t = Trade(portfolio_id=settings.default_portfolio_id, **payload.model_dump())
+    _assign_cash_book(t)
     db.add(t)
     if t.symbol:
         ensure_symbol_meta(db, t.symbol)
@@ -91,6 +103,7 @@ def update_trade(trade_id: int, payload: TradeUpdate, db: Session = Depends(get_
         raise HTTPException(404, "Trade not found")
     for k, v in payload.model_dump().items():
         setattr(t, k, v)
+    _assign_cash_book(t)
     if t.symbol:
         ensure_symbol_meta(db, t.symbol)
     db.query(DailyNav).filter(DailyNav.portfolio_id == settings.default_portfolio_id).delete()

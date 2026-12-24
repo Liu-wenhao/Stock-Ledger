@@ -11,8 +11,10 @@ import {
   UploadOutlined,
 } from '@ant-design/icons-vue'
 import {
+  bookDividends,
   deleteTrade,
   exportTradesUrl,
+  fetchPendingDividends,
   fetchTrades,
   importTrades,
 } from '@/api/portfolio'
@@ -33,6 +35,11 @@ const modalOpen = ref(false)
 const editRecord = ref(null)
 const initialTradeValues = ref(null)
 const highlightId = ref(null)
+const pendingLoading = ref(false)
+const pendingRows = ref([])
+const pendingChecked = ref([])
+const pendingAmounts = ref({})
+const booking = ref(false)
 const tableScrollY = useTableScrollY(420)
 const viewportWidth = ref(window.innerWidth)
 
@@ -53,6 +60,7 @@ const SIDE_LABELS = {
   Buy: '买入',
   Sell: '卖出',
   Dividend: '股息',
+  Bonus: '送转',
   Deposit: '入金',
   Withdrawal: '出金',
 }
@@ -63,11 +71,16 @@ const SIDE_COLORS = {
   Deposit: 'processing',
   Withdrawal: 'warning',
   Dividend: 'cyan',
+  Bonus: 'purple',
 }
 
 const typeOptions = computed(() => {
   if (sideGroup.value === 'dividends') {
-    return [{ value: '', label: '全部类型' }, { value: 'Dividend', label: '股息' }]
+    return [
+      { value: '', label: '全部类型' },
+      { value: 'Dividend', label: '股息' },
+      { value: 'Bonus', label: '送转' },
+    ]
   }
   return [
     { value: '', label: '全部类型' },
@@ -221,7 +234,7 @@ async function focusTradeById(rawId) {
     return
   }
 
-  const wantGroup = record.side === 'Dividend' ? 'dividends' : 'trades'
+  const wantGroup = ['Dividend', 'Bonus'].includes(record.side) ? 'dividends' : 'trades'
   if (sideGroup.value !== wantGroup) {
     sideGroup.value = wantGroup
     await load()
@@ -265,6 +278,61 @@ async function onUpload(file) {
 function onSaved() {
   load()
   emit('changed')
+}
+
+function pendingKindLabel(kind) {
+  return kind === 'bonus' ? '送转' : '现金'
+}
+
+function pendingStatusLabel(record) {
+  if (record.status === 'booked') return '已入账'
+  if (record.status === 'waiting') return record.message || '未到入账日'
+  if (record.status === 'unverified') return record.message || '待核验'
+  return '待确认'
+}
+
+async function findDividends() {
+  pendingLoading.value = true
+  try {
+    const rows = await fetchPendingDividends()
+    pendingRows.value = rows
+    pendingChecked.value = rows.filter((row) => row.bookable).map((row) => row.key)
+    const amounts = {}
+    for (const row of rows) {
+      if (row.kind === 'cash' && row.cash_amount != null) amounts[row.key] = Number(row.cash_amount)
+    }
+    pendingAmounts.value = amounts
+    if (!rows.length) message.info('没有找到待确认的分红或送转')
+  } catch (error) {
+    message.error(error?.response?.data?.detail || '查找分红失败')
+  } finally {
+    pendingLoading.value = false
+  }
+}
+
+async function confirmDividends() {
+  const items = pendingRows.value
+    .filter((row) => pendingChecked.value.includes(row.key) && row.bookable)
+    .map((row) => ({
+      key: row.key,
+      cash_amount: row.kind === 'cash' ? pendingAmounts.value[row.key] : undefined,
+    }))
+  if (!items.length) {
+    message.warning('请勾选要入账的分红或送转')
+    return
+  }
+  booking.value = true
+  try {
+    const result = await bookDividends(items)
+    message.success(`已入账 ${result.booked.length} 条`)
+    await load()
+    await findDividends()
+    emit('changed')
+  } catch (error) {
+    message.error(error?.response?.data?.detail || '入账失败')
+  } finally {
+    booking.value = false
+  }
 }
 
 function onViewportResize() {
@@ -331,6 +399,9 @@ onUnmounted(() => {
         />
       </a-space>
       <a-space class="primary-actions">
+        <a-button v-if="sideGroup === 'dividends'" :loading="pendingLoading" @click="findDividends">
+          查找分红
+        </a-button>
         <a-button type="primary" @click="openCreate()">
           <PlusOutlined /> 添加交易
         </a-button>
@@ -343,6 +414,106 @@ onUnmounted(() => {
           <DownloadOutlined /> 下载
         </a-button>
       </a-space>
+    </div>
+
+    <div v-if="sideGroup === 'dividends' && pendingRows.length" class="pending-panel">
+      <div class="pending-head">
+        <strong>待确认分红与送转</strong>
+        <a-button type="primary" size="small" :loading="booking" @click="confirmDividends">确认入账</a-button>
+      </div>
+      <div class="pending-table">
+        <a-table
+          :columns="[
+            { title: '选择', key: 'check', width: 64 },
+            { title: '商品', key: 'symbol' },
+            { title: '类型', key: 'kind', width: 72 },
+            { title: '资格日', dataIndex: 'entitlement_date', width: 120 },
+            { title: '派息日', dataIndex: 'pay_date', width: 120 },
+            { title: '资格股数', key: 'eligible_qty', align: 'right' },
+            { title: '每股', key: 'per_share', align: 'right' },
+            { title: '现金或股数', key: 'amount', align: 'right' },
+            { title: '状态', key: 'status', width: 110 },
+          ]"
+          :data-source="pendingRows"
+          :pagination="false"
+          row-key="key"
+          size="small"
+        >
+          <template #bodyCell="{ column, record }">
+            <template v-if="column.key === 'check'">
+              <a-checkbox
+                :checked="pendingChecked.includes(record.key)"
+                :disabled="!record.bookable"
+                @change="(event) => {
+                  pendingChecked = event.target.checked
+                    ? [...pendingChecked, record.key]
+                    : pendingChecked.filter((key) => key !== record.key)
+                }"
+              />
+            </template>
+            <template v-else-if="column.key === 'symbol'">
+              <SymbolCell :symbol="record.symbol" :name="record.name" />
+            </template>
+            <template v-else-if="column.key === 'kind'">{{ pendingKindLabel(record.kind) }}</template>
+            <template v-else-if="column.key === 'eligible_qty'">
+              {{ record.eligible_qty == null ? '—' : formatQty(record.eligible_qty) }}
+            </template>
+            <template v-else-if="column.key === 'per_share'">
+              {{ record.per_share == null ? '—' : record.per_share }}
+            </template>
+            <template v-else-if="column.key === 'amount'">
+              <a-input-number
+                v-if="record.kind === 'cash' && record.bookable"
+                v-model:value="pendingAmounts[record.key]"
+                :min="0"
+                :step="0.01"
+                size="small"
+              />
+              <span v-else-if="record.kind === 'bonus'">{{ record.bonus_qty == null ? '—' : formatQty(record.bonus_qty) }}</span>
+              <span v-else>{{ record.cash_amount == null ? '—' : record.cash_amount }}</span>
+            </template>
+            <template v-else-if="column.key === 'status'">{{ pendingStatusLabel(record) }}</template>
+          </template>
+        </a-table>
+      </div>
+      <div class="pending-cards">
+        <article v-for="record in pendingRows" :key="record.key" class="pending-card">
+          <label class="pending-card-head">
+            <a-checkbox
+              :checked="pendingChecked.includes(record.key)"
+              :disabled="!record.bookable"
+              @change="(event) => {
+                pendingChecked = event.target.checked
+                  ? [...pendingChecked, record.key]
+                  : pendingChecked.filter((key) => key !== record.key)
+              }"
+            />
+            <SymbolCell :symbol="record.symbol" :name="record.name" />
+          </label>
+          <dl>
+            <div><dt>类型</dt><dd>{{ pendingKindLabel(record.kind) }}</dd></div>
+            <div><dt>资格日</dt><dd>{{ record.entitlement_date || '—' }}</dd></div>
+            <div><dt>派息日</dt><dd>{{ record.pay_date || '—' }}</dd></div>
+            <div><dt>资格股数</dt><dd>{{ record.eligible_qty == null ? '—' : formatQty(record.eligible_qty) }}</dd></div>
+            <div><dt>每股</dt><dd>{{ record.per_share == null ? '—' : record.per_share }}</dd></div>
+            <div>
+              <dt>{{ record.kind === 'bonus' ? '送转股数' : '现金' }}</dt>
+              <dd>
+                <a-input-number
+                  v-if="record.kind === 'cash' && record.bookable"
+                  v-model:value="pendingAmounts[record.key]"
+                  :min="0"
+                  :step="0.01"
+                  size="small"
+                />
+                <span v-else-if="record.kind === 'bonus'">{{ record.bonus_qty == null ? '—' : formatQty(record.bonus_qty) }}</span>
+                <span v-else>{{ record.cash_amount == null ? '—' : record.cash_amount }}</span>
+              </dd>
+            </div>
+            <div><dt>状态</dt><dd>{{ pendingStatusLabel(record) }}</dd></div>
+          </dl>
+        </article>
+      </div>
     </div>
 
     <div class="mobile-scroll-hint">左右滑动查看价格、数量和操作</div>
@@ -421,6 +592,60 @@ onUnmounted(() => {
   min-width: 40px;
 }
 
+.pending-panel {
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid #e6e8ee;
+  border-radius: 10px;
+  background: #fafbfe;
+}
+
+.pending-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.pending-cards {
+  display: none;
+}
+
+.pending-card {
+  padding: 12px;
+  border: 1px solid #e6e8ee;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.pending-card + .pending-card {
+  margin-top: 8px;
+}
+
+.pending-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pending-card dl {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 12px;
+  margin: 0;
+}
+
+.pending-card dt {
+  color: #6b7280;
+  font-size: 12px;
+}
+
+.pending-card dd {
+  margin: 0;
+}
+
 :deep(.trade-row-highlight > td) {
   background: #e8f0fe !important;
 }
@@ -443,7 +668,7 @@ onUnmounted(() => {
   }
 
   .primary-actions {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .filter-actions :deep(.ant-space-item),
@@ -461,6 +686,14 @@ onUnmounted(() => {
 }
 
 @media (max-width: 560px) {
+  .pending-table {
+    display: none;
+  }
+
+  .pending-cards {
+    display: block;
+  }
+
   .filter-actions {
     grid-template-columns: 1fr;
   }

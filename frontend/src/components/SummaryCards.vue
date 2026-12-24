@@ -65,6 +65,13 @@ const cards = computed(() => {
           amount: cash.amount,
           currency: cash.currency,
         },
+        ...(toNumber(s.bond_value) > 0
+          ? [{
+              prefix: '债券',
+              amount: moneyParts(s.bond_value, s.currency).amount,
+              currency: s.currency,
+            }]
+          : []),
       ],
     },
     {

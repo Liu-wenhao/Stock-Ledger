@@ -15,7 +15,7 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models.entities import IndicatorTrendCache, PositionStop, SymbolMeta
 from app.services import dingtalk
-from app.services.bars import bar_key, chart_session_bar, cn_session_bars, open_session_bars
+from app.services.bars import bar_key, chart_session_bar, cn_session_bars, hk_session_bars, open_session_bars
 from app.services.market_scope import market_of
 from app.services.position_scope import position_symbols
 from app.services.price_history import history_version
@@ -28,6 +28,9 @@ _stop = threading.Event()
 _thread: threading.Thread | None = None
 _calendars: dict[str, object] = {}
 _CALENDAR_NAMES = {"us": "XNYS", "cn": "XSHG", "hk": "XHKG"}
+# DingTalk only after the live price moves this far from the last successful push.
+_NOTIFY_MOVE_RATIO = 0.005
+_NOTIFIED_PRICE_KEY = "_notified_price"
 
 
 def _encode(payload: dict) -> bytes:
@@ -60,8 +63,16 @@ def _monitored_symbols(db: Session) -> list[str]:
     return position_symbols(db, settings.default_portfolio_id, include_closed=False)
 
 
+def _dingtalk_enabled_for(symbol: str) -> bool:
+    """US holdings stay monitored, but DingTalk pushes are CN/HK only."""
+    return market_of(symbol) != "us"
+
+
 def _market_open(market: str, now: datetime | None = None) -> bool:
-    """Exchange-calendar check avoids collecting on weekends, holidays and lunch breaks."""
+    """Exchange-calendar check avoids weekends and holidays.
+
+    A-share lunch still collects so the chart keeps today's morning print.
+    """
     try:
         import exchange_calendars as xcals
         import pandas as pd
@@ -75,7 +86,9 @@ def _market_open(market: str, now: datetime | None = None) -> bool:
             stamp = stamp.tz_localize("UTC")
         else:
             stamp = stamp.tz_convert("UTC")
-        return bool(calendar.is_open_on_minute(stamp.floor("min"), ignore_breaks=False))
+        # CN/HK lunch is still the same session; keep attaching today's bar.
+        ignore_breaks = market in {"cn", "hk"}
+        return bool(calendar.is_open_on_minute(stamp.floor("min"), ignore_breaks=ignore_breaks))
     except Exception as exc:
         logger.warning("indicator monitor calendar failed for %s: %s", market, type(exc).__name__)
         return False
@@ -163,7 +176,46 @@ def _state(raw: str | None) -> dict[str, str]:
         return {}
 
 
+def _signal_state(notified: dict[str, str]) -> dict[str, str]:
+    """Signal keys only; reserved keys like the last notified price are ignored."""
+    return {key: label for key, label in notified.items() if not str(key).startswith("_")}
+
+
+def _notified_price(notified: dict[str, str]) -> float | None:
+    raw = notified.get(_NOTIFIED_PRICE_KEY)
+    if raw is None or raw == "":
+        return None
+    try:
+        price = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return price
+
+
+def _pack_notified(current: dict[str, str], price: float) -> dict[str, str]:
+    packed = dict(current)
+    packed[_NOTIFIED_PRICE_KEY] = f"{float(price):.6f}"
+    return packed
+
+
+def _price_moved_enough(price: float, prior: float | None) -> bool:
+    """True when there is no prior push price, or the move since that push is >= 0.5%."""
+    if not math.isfinite(price) or price <= 0:
+        return False
+    if prior is None or prior <= 0:
+        return True
+    return abs(price / prior - 1) >= _NOTIFY_MOVE_RATIO
+
+
+def _seed_notified_price(notified: dict[str, str], price: float) -> dict[str, str]:
+    """Attach a notify baseline price without changing the signal snapshot."""
+    return _pack_notified(_signal_state(notified), price)
+
+
 def _transition_labels(current: dict[str, str], notified: dict[str, str]) -> list[str]:
+    notified = _signal_state(notified)
     labels = [label for key, label in current.items() if notified.get(key) != label]
     for key, old_label in notified.items():
         if key in current:
@@ -213,6 +265,8 @@ def _signal_message(symbol: str, name: str | None, payload: dict, labels: list[s
         content.append(f"- RSI(14)：{point['rsi']}")
     if point.get("ma20") is not None:
         content.append(f"- MA20：{point['ma20']}（偏离 {point.get('vs_ma20')}%）")
+    if point.get("anchor_vwap") is not None:
+        content.append(f"- AVWAP：{point['anchor_vwap']}（距锚：{point.get('vs_anchor')}%）")
     content.extend(f"- **{label}**" for label in labels)
     content.append("\n仅作规则提醒，不自动下单。")
     return title, "\n".join(content)
@@ -233,13 +287,17 @@ def _record_error(symbol: str, message: str) -> None:
         row.last_error = message[:512]
         db.commit()
         if row.error_count >= 3 and not row.error_notified and dingtalk.configured():
-            sent = dingtalk.send_markdown(
-                f"{symbol} 指标采集异常",
-                f"**{symbol}** 连续 {row.error_count} 次采集失败：{message}\n\n系统会继续每分钟重试。",
-            )
-            if sent:
+            if not _dingtalk_enabled_for(symbol):
                 row.error_notified = 1
                 db.commit()
+            else:
+                sent = dingtalk.send_markdown(
+                    f"{symbol} 指标采集异常",
+                    f"**{symbol}** 连续 {row.error_count} 次采集失败：{message}\n\n系统会继续每分钟重试。",
+                )
+                if sent:
+                    row.error_notified = 1
+                    db.commit()
     finally:
         db.close()
 
@@ -292,23 +350,57 @@ def _refresh_symbol(symbol: str, session_bar: dict | None) -> None:
             db.commit()
 
             meta = db.query(SymbolMeta).filter(SymbolMeta.symbol == symbol).one_or_none()
-            if was_error and dingtalk.configured():
+            notify = dingtalk.configured() and _dingtalk_enabled_for(symbol)
+            if was_error and notify:
                 dingtalk.send_markdown(
                     f"{meta.name if meta and meta.name else symbol} 指标采集恢复",
                     f"`{symbol}` 已恢复每分钟指标采集，最新价 {_latest_price_label(point)}。",
                 )
             if dingtalk.configured():
                 db.refresh(row, with_for_update=True)
-                transition_labels = _transition_labels(current, _state(row.notified_state_json))
-                if transition_labels:
-                    title, content = _signal_message(
-                        symbol,
-                        meta.name if meta else None,
-                        payload,
-                        transition_labels,
-                    )
-                    if dingtalk.send_markdown(title, content):
-                        row.notified_state_json = json.dumps(current, ensure_ascii=False, separators=(",", ":"))
+                notified = _state(row.notified_state_json)
+                prior_price = _notified_price(notified)
+                # Old rows already had a DingTalk baseline but no stored price.
+                # Seed current price quietly so signal flicker does not look like a first push.
+                if prior_price is None and _signal_state(notified):
+                    seed_price = float(row.last_price) if row.last_price is not None else price
+                    if math.isfinite(seed_price) and seed_price > 0:
+                        row.notified_state_json = json.dumps(
+                            _seed_notified_price(notified, seed_price),
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        db.commit()
+                        notified = _state(row.notified_state_json)
+                        prior_price = _notified_price(notified)
+                transition_labels = _transition_labels(current, notified)
+                # First push still needs a signal change; later pushes require a
+                # >=0.5% move from the last successfully notified price.
+                moved = _price_moved_enough(price, prior_price)
+                if prior_price is None:
+                    should_send = bool(transition_labels)
+                    labels = transition_labels
+                else:
+                    should_send = moved
+                    labels = transition_labels if transition_labels else list(current.values())
+                if should_send:
+                    packed = _pack_notified(current, price)
+                    if notify:
+                        title, content = _signal_message(
+                            symbol,
+                            meta.name if meta else None,
+                            payload,
+                            labels,
+                        )
+                        if dingtalk.send_markdown(title, content):
+                            row.notified_state_json = json.dumps(
+                                packed, ensure_ascii=False, separators=(",", ":")
+                            )
+                    else:
+                        # Absorb US pushes so they do not queue for a later send.
+                        row.notified_state_json = json.dumps(
+                            packed, ensure_ascii=False, separators=(",", ":")
+                        )
                 db.commit()
         finally:
             db.close()
@@ -381,10 +473,13 @@ def run_indicator_cycle(now: datetime | None = None) -> int:
     live: dict[str, dict] = {}
     us_symbols = [symbol for symbol in active if market_of(symbol) == "us"]
     cn_symbols = [symbol for symbol in active if market_of(symbol) == "cn"]
+    hk_symbols = [symbol for symbol in active if market_of(symbol) == "hk"]
     if us_symbols:
         live.update(open_session_bars(us_symbols))
     if cn_symbols:
         live.update(cn_session_bars(cn_symbols))
+    if hk_symbols:
+        live.update(hk_session_bars(hk_symbols))
     for symbol in active:
         key = bar_key(symbol)
         if key in live:

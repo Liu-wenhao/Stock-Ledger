@@ -353,14 +353,24 @@ def open_session_bars(symbols: list[str], *, when_closed: bool = False) -> dict[
 
 def cn_session_bars(symbols: list[str]) -> dict[str, dict]:
     """Today's A-share bars from the shared live quote cache. Not stored."""
+    return _listed_session_bars(symbols, "cn", "Asia/Shanghai")
+
+
+def hk_session_bars(symbols: list[str]) -> dict[str, dict]:
+    """Today's Hong Kong bars from the shared live quote cache. Not stored."""
+    return _listed_session_bars(symbols, "hk", "Asia/Hong_Kong")
+
+
+def _listed_session_bars(symbols: list[str], market: str, zone: str) -> dict[str, dict]:
+    """Build today's CN/HK session bar from the shared quote cache. Not stored."""
     from app.services.data_sources import fetch_quotes
     from app.services.market import _parse_as_of
     from app.services.market_scope import market_of
 
-    local = _local_now("Asia/Shanghai", None)
+    local = _local_now(zone, None)
     session = _local_session(local, 9 * 60 + 30)
     try:
-        quotes = fetch_quotes([symbol for symbol in symbols if market_of(symbol) == "cn"])
+        quotes = fetch_quotes([symbol for symbol in symbols if market_of(symbol) == market])
     except Exception:
         return {}
     found: dict[str, dict] = {}
@@ -392,23 +402,27 @@ def chart_session_bar(symbol: str, bars: list[dict]) -> dict | None:
 
     kind = market_of(symbol)
     if kind == "hk":
-        return None
+        return _listed_chart_bar(symbol, bars, "Asia/Hong_Kong", hk_session_bars)
     if kind == "cn":
-        return _cn_chart_bar(symbol, bars)
+        return _listed_chart_bar(symbol, bars, "Asia/Shanghai", cn_session_bars)
     session = us_equity_session_date().isoformat()
     if bars and bars[-1]["d"] >= session:
         return None
     return open_session_bars([symbol], when_closed=True).get(bar_key(symbol))
 
 
-def _cn_chart_bar(symbol: str, bars: list[dict]) -> dict | None:
-    """A-share print for the current Shanghai session, including lunch. Not stored."""
-    local = _local_now("Asia/Shanghai", None)
+def _listed_chart_bar(symbol: str, bars: list[dict], zone: str, fetcher) -> dict | None:
+    """Listed-market print for the current cash session, including lunch. Not stored."""
+    local = _local_now(zone, None)
     session = _local_session(local, 9 * 60 + 30)
     if bars and bars[-1]["d"] >= session.isoformat():
         return None
-    return cn_session_bars([symbol]).get(bar_key(symbol))
+    return fetcher([symbol]).get(bar_key(symbol))
 
+
+def _cn_chart_bar(symbol: str, bars: list[dict]) -> dict | None:
+    """A-share print for the current Shanghai session, including lunch. Not stored."""
+    return _listed_chart_bar(symbol, bars, "Asia/Shanghai", cn_session_bars)
 
 def _cn_bar_from_quote(text: str, code: str, session: date) -> dict | None:
     from app.services.market import _parse_as_of

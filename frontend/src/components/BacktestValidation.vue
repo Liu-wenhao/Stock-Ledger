@@ -1,6 +1,6 @@
 <script setup>
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { fetchBacktestValidation } from '@/api/portfolio'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { fetchBacktestSymbols, fetchBacktestValidation } from '@/api/portfolio'
 import { marketCurrency, pnlClass, tickerOf } from '@/utils/format'
 
 const props = defineProps({
@@ -26,6 +26,60 @@ const loading = ref(false)
 const error = ref('')
 const changedDuringRequest = ref(false)
 let requestToken = 0
+
+const symbolItems = ref([])
+const symbolsLoading = ref(false)
+const symbolsLoaded = ref(false)
+const selectedSymbols = ref([])
+let initializingSymbols = false
+
+const heldSymbols = computed(() => symbolItems.value.filter((item) => item.held).map((item) => item.symbol))
+const symbolOptions = computed(() => {
+  const held = symbolItems.value.filter((item) => item.held)
+  const closed = symbolItems.value.filter((item) => !item.held)
+  const toOption = (item) => ({
+    value: item.symbol,
+    label: item.name ? `${tickerOf(item.symbol)} · ${item.name}` : tickerOf(item.symbol),
+  })
+  const groups = []
+  if (held.length) groups.push({ label: `当前持仓（${held.length}）`, options: held.map(toOption) })
+  if (closed.length) groups.push({ label: `已清仓（${closed.length}）`, options: closed.map(toOption) })
+  return groups
+})
+
+function filterSymbolOption(input, option) {
+  const query = String(input || '').trim().toLowerCase()
+  if (!query) return true
+  return String(option?.label || '').toLowerCase().includes(query) || String(option?.value || '').toLowerCase().includes(query)
+}
+
+function selectHeldSymbols() {
+  selectedSymbols.value = [...heldSymbols.value]
+}
+
+function selectAllSymbols() {
+  selectedSymbols.value = symbolItems.value.map((item) => item.symbol)
+}
+
+async function loadSymbols() {
+  if (symbolsLoading.value || symbolsLoaded.value) return
+  symbolsLoading.value = true
+  try {
+    const res = await fetchBacktestSymbols()
+    const items = Array.isArray(res?.items) ? res.items : []
+    symbolItems.value = items
+    const held = items.filter((item) => item.held).map((item) => item.symbol)
+    initializingSymbols = true
+    selectedSymbols.value = held.length ? held : items.map((item) => item.symbol)
+    symbolsLoaded.value = true
+  } catch {
+    // 加载失败时不阻断验证，回退为后端默认标的池
+  } finally {
+    symbolsLoading.value = false
+    await nextTick()
+    initializingSymbols = false
+  }
+}
 
 const summary = computed(() => report.value?.summary || {})
 const folds = computed(() => report.value?.folds || [])
@@ -131,6 +185,11 @@ function invalidate() {
 
 async function reload() {
   if (loading.value) return
+  if (!symbolsLoaded.value) await loadSymbols()
+  if (symbolItems.value.length > 0 && selectedSymbols.value.length === 0) {
+    error.value = '请至少选择一只验证标的。'
+    return
+  }
   const invalidSetting = settingFields.find((field) => {
     const value = numeric(settings.value[field.key])
     return !Number.isInteger(value) || value < field.min || value > field.max
@@ -153,6 +212,9 @@ async function reload() {
     params.start = start.format('YYYY-MM-DD')
     params.end = end.format('YYYY-MM-DD')
   }
+  if (selectedSymbols.value.length > 0) {
+    params.symbols = selectedSymbols.value.join(',')
+  }
   try {
     const result = await fetchBacktestValidation(params)
     if (token === requestToken) report.value = result
@@ -168,6 +230,11 @@ async function reload() {
 
 watch(() => props.reviewRange, invalidate, { deep: true })
 watch(settings, invalidate, { deep: true })
+watch(selectedSymbols, () => {
+  if (initializingSymbols) return
+  invalidate()
+}, { deep: true })
+onMounted(() => { loadSymbols() })
 onUnmounted(() => { requestToken += 1 })
 defineExpose({ reload, busy: loading })
 </script>
@@ -179,8 +246,30 @@ defineExpose({ reload, busy: loading })
         <h2>固定规则 · 样本外检查</h2>
         <span class="scope-tag">只读研究</span>
       </div>
-      <p class="description">当前范围 {{ selectedRange }}。沿用持仓与已清仓股票池；训练段只作参考，不拟合参数。修改配置后点击顶部“刷新数据”运行，不自动调参、启用策略或下单。</p>
+      <p class="description">当前范围 {{ selectedRange }}。默认选中当前持仓，可在下方自由增删持仓或已清仓标的；训练段只作参考，不拟合参数。修改配置后点击顶部“刷新数据”运行，不自动调参、启用策略或下单。</p>
       <div class="rule-tags"><span v-for="rule in fixedRules" :key="rule">{{ rule }}</span></div>
+      <div class="symbols-field">
+        <div class="symbols-head">
+          <span>验证股票（已选 {{ selectedSymbols.length }} / {{ symbolItems.length }}）</span>
+          <div class="symbols-actions">
+            <button type="button" :disabled="loading || !heldSymbols.length" @click="selectHeldSymbols">仅持仓</button>
+            <button type="button" :disabled="loading || !symbolItems.length" @click="selectAllSymbols">全选</button>
+          </div>
+        </div>
+        <a-select
+          v-model:value="selectedSymbols"
+          mode="multiple"
+          show-search
+          allow-clear
+          :loading="symbolsLoading"
+          :disabled="loading"
+          :options="symbolOptions"
+          :filter-option="filterSymbolOption"
+          :max-tag-count="'responsive'"
+          placeholder="默认选中当前持仓，可搜索添加或移除标的"
+          aria-label="滚动验证股票多选"
+        />
+      </div>
       <div class="setting-grid">
         <label v-for="field in settingFields" :key="field.key">
           <span>{{ field.label }}</span>
@@ -326,7 +415,13 @@ h2, h3 { margin: 0; color: var(--text); font-size: 16px; font-weight: 650; }
 .scope-tag, .rule-tags span, .quality-tag { display: inline-block; padding: 4px 8px; border-radius: 6px; background: var(--chip); color: var(--muted); font-size: 11px; white-space: nowrap; }
 .scope-tag { color: var(--blue); }
 .rule-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-.setting-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+.symbols-field { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; min-width: 0; }
+.symbols-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 11px; }
+.symbols-actions { display: inline-flex; gap: 10px; }
+.symbols-actions button { padding: 0; border: 0; background: transparent; color: var(--blue); font: inherit; font-size: 11px; cursor: pointer; }
+.symbols-actions button:disabled { opacity: 0.4; cursor: not-allowed; }
+.symbols-field :deep(.ant-select) { width: 100%; }
+.setting-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
 .setting-grid label { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .setting-grid label > span { color: var(--muted); font-size: 11px; }
 .setting-grid :deep(.ant-input-number) { width: 100%; }

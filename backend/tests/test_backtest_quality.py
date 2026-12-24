@@ -10,8 +10,8 @@ from app.services.backtest_quality import BacktestOptions, coverage_row, data_fi
 
 
 class BacktestQualityTest(unittest.TestCase):
-    def test_options_default_to_next_open_and_explicit_zero_reference(self):
-        self.assertEqual(BacktestOptions().execution, "next_open")
+    def test_options_default_to_current_close_and_explicit_zero_reference(self):
+        self.assertEqual(BacktestOptions().execution, "current_close")
         self.assertEqual(BacktestOptions().risk_free_rate_pct, 0)
         self.assertEqual(BacktestOptions(slippage_multiplier=2).slippage_multiplier, 2)
 
@@ -153,7 +153,7 @@ class BacktestQualityTest(unittest.TestCase):
         namespace = {}
         code = ak_backtest.engine_source()
         exec(compile(code, "exported-backtest-engine", "exec"), namespace)
-        self.assertEqual(namespace["_build_strategy_class"]().signal_execution, "next_open")
+        self.assertEqual(namespace["_build_strategy_class"]().signal_execution, "current_close")
         self.assertEqual(namespace["WARMUP_BARS"], 120)
         self.assertEqual(namespace["_series"]([10, 10], 10), [10.0, 10.0])
         rules = namespace["_alpha_strategies"](make_bars(140), 50, None)

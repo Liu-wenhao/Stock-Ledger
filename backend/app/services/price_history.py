@@ -36,17 +36,21 @@ def history_through(symbol: str) -> date:
 def load_history_bars(
     db: Session, symbol: str, *, end: date | None = None, fetch_missing: bool = True,
 ) -> list[dict]:
+    through = history_through(symbol)
+    if end is not None:
+        through = min(through, end)
     if uses_market_store(symbol):
         bars = market_bars.load_market_bars(db, symbol, end=end)
         if not bars:
             raise ValueError(f"全市场数据库中没有 {symbol} 的已收盘日线，请先回填数据")
+        if not fetch_missing and bars[-1]["d"] < through.isoformat():
+            from app.services.bar_archive import request_bar_archive
+
+            request_bar_archive(symbol, through)
         return bars
     from app.services.bars import _read_stored, bar_key, load_symbol_bars
 
     if not fetch_missing:
-        through = history_through(symbol)
-        if end is not None:
-            through = min(through, end)
         bars = [bar for bar in _read_stored(db, bar_key(symbol)) if bar["d"] <= through.isoformat()]
         if not bars or bars[-1]["d"] < through.isoformat():
             from app.services.bar_archive import request_bar_archive

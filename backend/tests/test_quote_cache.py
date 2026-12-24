@@ -32,6 +32,14 @@ class SharedQuoteCacheTest(unittest.TestCase):
             for symbol in symbols
         }
 
+    def test_google_uses_the_listed_class_a_ticker(self):
+        from app.services.market_bars import store_key
+
+        self.assertEqual(market._provider_ticker("GOOGLE"), "GOOGL")
+        self.assertEqual(data_sources._yahoo_symbol("GOOGLE"), "GOOGL")
+        self.assertEqual(store_key("us", "GOOGLE"), "GOOGL")
+        self.assertEqual(market._provider_ticker("NASDAQ:GOOGL"), "GOOGL")
+
     def test_overlapping_batches_only_fetch_missing_symbols(self):
         with patch.object(data_sources, "_fetch_quotes_uncached", side_effect=self._quotes) as provider:
             first = data_sources.fetch_quotes(["NASDAQ:QQQ", "NASDAQ:INTC"])
@@ -126,6 +134,20 @@ class SharedQuoteCacheTest(unittest.TestCase):
         self.assertEqual(live["512480.SS"]["v"], 200)
         self.assertEqual(live["512480.SS"]["dol"], 3000)
         self.assertEqual(chart, live["512480.SS"])
+
+    def test_prices_hk_chart_and_monitor_reuse_one_quote_fetch(self):
+        with (
+            patch.object(data_sources, "_fetch_quotes_uncached", side_effect=self._quotes) as provider,
+            patch.object(bars, "_local_now", return_value=datetime(2026, 11, 23, 10, tzinfo=ZoneInfo("Asia/Hong_Kong"))),
+        ):
+            quotes = market._fetch_global_stock_data_batch(["HKEX:03121"])
+            live = bars.hk_session_bars(["HKEX:03121"])
+            chart = bars.chart_session_bar("HKEX:03121", [{"d": "2026-11-20"}])
+        provider.assert_called_once_with(["HKEX:03121"])
+        self.assertEqual(live["03121.HK"]["c"], float(quotes["HKEX:03121"]["price"]))
+        self.assertEqual(live["03121.HK"]["v"], 200)
+        self.assertEqual(live["03121.HK"]["dol"], 3000)
+        self.assertEqual(chart, live["03121.HK"])
 
     def test_previous_yahoo_daily_quote_is_not_relabelled_as_today(self):
         old = self._quotes(["NASDAQ:QQQ"])

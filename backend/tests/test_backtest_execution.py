@@ -20,7 +20,7 @@ def forced_rules(rows, *arguments, **options):
 
 
 class BacktestExecutionTest(unittest.TestCase):
-    def _run_one(self, bars, *, execution="next_open", end_index=None):
+    def _run_one(self, bars, *, execution="current_close", end_index=None):
         end_index = len(bars) - 1 if end_index is None else end_index
         with (
             patch.object(ak_backtest, "_alpha_strategies", side_effect=forced_rules),
@@ -52,7 +52,7 @@ class BacktestExecutionTest(unittest.TestCase):
 
     def test_next_open_uses_actual_gap_price_and_separate_signal_and_fill_dates(self):
         bars = self._gapped_bars()
-        item = self._run_one(bars)
+        item = self._run_one(bars, execution="next_open")
         self.assertEqual(item["error"], "")
         trade = item["trades"][0]
         self.assertEqual(trade["signal"], bars[120]["d"])
@@ -64,9 +64,9 @@ class BacktestExecutionTest(unittest.TestCase):
         self.assertEqual(ak_backtest._trade_day(trade["entry_at"], "us"), trade["entry"])
         self.assertIn(bars[-1]["d"], item["curve"])
 
-    def test_legacy_close_execution_is_an_explicit_comparison_not_the_default(self):
+    def test_current_close_is_the_default_same_day_fill(self):
         bars = self._gapped_bars()
-        trade = self._run_one(bars, execution="current_close")["trades"][0]
+        trade = self._run_one(bars)["trades"][0]
         self.assertEqual(trade["signal"], trade["entry"])
         self.assertEqual(trade["entry"], bars[120]["d"])
         self.assertEqual(trade["exit_signal"], trade["exit"])
@@ -108,7 +108,7 @@ class BacktestExecutionTest(unittest.TestCase):
         self.assertLess(item["end_value"], 1000)
 
     def test_hold_baseline_retries_an_unaffordable_gap_without_fake_fills(self):
-        item = self._run_one(self._gapped_bars())
+        item = self._run_one(self._gapped_bars(), execution="next_open")
         self.assertTrue(any("买入不动基准" in warning for warning in item["warnings"]))
         self.assertEqual(item["hold_curve"][sorted(item["hold_curve"])[1]], 1000)
         self.assertNotEqual(item["hold_curve"][sorted(item["hold_curve"])[2]], 1000)
@@ -160,6 +160,8 @@ class BacktestExecutionTest(unittest.TestCase):
 
     def test_partial_fills_use_weighted_actual_cost_and_flat_exit_starts_cooldown(self):
         class TrackingStrategy(ak_backtest._Strategy):
+            signal_execution = "next_open"
+
             def __init__(self):
                 super().__init__()
                 self.observations = []
@@ -183,7 +185,7 @@ class BacktestExecutionTest(unittest.TestCase):
             result = aq.run_backtest(
                 data=ak_backtest._frame("NASDAQ:INTC", bars), strategy=strategy,
                 start_time=bars[120]["d"], end_time=bars[-1]["d"],
-                **ak_backtest._engine_kwargs("us", "NASDAQ:INTC", 1000, BacktestOptions()),
+                **ak_backtest._engine_kwargs("us", "NASDAQ:INTC", 1000, BacktestOptions(execution="next_open")),
             )
         first, second = strategy.observations[:2]
         self.assertEqual(first[1]["shares"], 5)
@@ -217,7 +219,7 @@ class BacktestExecutionTest(unittest.TestCase):
             "pnl": 12, "commission": 2, "net_pnl": 10, "quantity": 10,
         }]))
         frame = ak_backtest._frame("NASDAQ:INTC", bars)
-        cycle = ak_backtest._cycle_rows(result, frame, fills=fills)[0]
+        cycle = ak_backtest._cycle_rows(result, frame, execution="next_open", fills=fills)[0]
         self.assertAlmostEqual(cycle["mae"], 0.5)
         self.assertAlmostEqual(cycle["mfe"], 2.5)
         self.assertEqual(cycle["held"], 2)

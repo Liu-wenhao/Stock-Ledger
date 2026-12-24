@@ -26,6 +26,8 @@ export const updateHoldingLimit = (data) =>
   http.put('/api/holdings/limit', data).then((r) => r.data)
 export const updateHoldingSleeve = (data) =>
   http.put('/api/holdings/sleeve', data).then((r) => r.data)
+export const updateHoldingAssetClass = (data) =>
+  http.put('/api/holdings/asset-class', data).then((r) => r.data)
 export const fetchMonthlyReturns = (params) =>
   http.get('/api/analysis/monthly-returns', { params }).then((r) => r.data)
 export const fetchProfitSeries = (params) =>
@@ -42,11 +44,16 @@ export const fetchStrategyEngine = () =>
   http.get('/api/analysis/strategy/engine').then((r) => r.data)
 export const fetchBacktest = (params) =>
   http.get('/api/analysis/backtest', { params, timeout: 180000 }).then((r) => r.data)
+export const fetchBacktestSymbols = () =>
+  http.get('/api/analysis/backtest/symbols').then((r) => r.data)
 export const fetchBacktestValidation = (params) =>
   http.get('/api/analysis/backtest/validation', { params, timeout: 900000 }).then((r) => r.data)
 export const fetchBacktestCandles = (symbol, params) =>
   http.get('/api/analysis/backtest/candles', { params: { symbol, ...params }, timeout: 120000 }).then((r) => r.data)
 export const fetchTrades = (params) => http.get('/api/trades', { params }).then((r) => r.data)
+export const fetchPendingDividends = () =>
+  http.get('/api/dividends/pending', { timeout: 180000 }).then((r) => r.data)
+export const bookDividends = (items) => http.post('/api/dividends/book', { items }).then((r) => r.data)
 export const createTrade = (data) => http.post('/api/trades', data).then((r) => r.data)
 export const updateTrade = (id, data) => http.put(`/api/trades/${id}`, data).then((r) => r.data)
 export const deleteTrade = (id) => http.delete(`/api/trades/${id}`).then((r) => r.data)

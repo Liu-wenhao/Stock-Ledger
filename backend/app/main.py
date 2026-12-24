@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api import auth, market_api, news, portfolio, research, trades
+from app.api import auth, dividends, market_api, news, portfolio, reports, research, trades
 from app.core.auth_middleware import AuthenticationMiddleware
 from app.core.config import get_settings
 from app.core.database import Base, SessionLocal, engine
@@ -31,6 +31,7 @@ def _ensure_schema() -> None:
         "ALTER TABLE position_stop ADD COLUMN max_buy_amount DECIMAL(18, 6) NULL",
         "ALTER TABLE position_stop ADD COLUMN take_profit_price DECIMAL(18, 6) NULL",
         "ALTER TABLE position_stop ADD COLUMN sleeve VARCHAR(16) NULL",
+        "ALTER TABLE symbol_meta ADD COLUMN asset_class VARCHAR(16) NOT NULL DEFAULT 'stock'",
         "ALTER TABLE arms_reading ADD COLUMN above_ma20 DECIMAL(8, 2) NULL",
         "ALTER TABLE arms_reading ADD COLUMN ma_valid INT NULL",
         "ALTER TABLE arms_reading ADD COLUMN ma_total INT NULL",
@@ -91,11 +92,13 @@ async def lifespan(_: FastAPI):
     init_db()
     from app.services.bar_archive import start_bar_archive, stop_bar_archive
     from app.services.indicator_monitor import start_indicator_monitor, stop_indicator_monitor
+    from app.services.daily_report import start_daily_report, stop_daily_report
     from app.services.sentiment import start_close_capture, stop_close_capture
 
     start_bar_archive()
     start_close_capture()
     start_indicator_monitor()
+    start_daily_report()
     try:
         yield
     finally:
@@ -111,6 +114,7 @@ async def lifespan(_: FastAPI):
         stop_indicator_monitor()
         stop_bar_archive()
         stop_close_capture()
+        stop_daily_report()
 
 
 class MarketScopeMiddleware:
@@ -145,10 +149,12 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(trades.router)
+app.include_router(dividends.router)
 app.include_router(portfolio.router)
 app.include_router(market_api.router)
 app.include_router(news.router)
 app.include_router(research.router)
+app.include_router(reports.router)
 
 
 @app.get("/api/health")

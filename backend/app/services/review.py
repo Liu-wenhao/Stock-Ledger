@@ -882,12 +882,14 @@ def _latest_closed_cycles(
     today: date,
     cutoff: date | None = None,
 ) -> list[dict]:
+    from app.services.position_scope import is_delisted
+
     if cutoff is None:
         cutoff = today - timedelta(days=REENTRY_LOOKBACK_DAYS)
     latest: dict[str, dict] = {}
     for cycle in cycles:
         symbol = cycle["symbol"]
-        if symbol in open_symbols:
+        if symbol in open_symbols or is_delisted(symbol):
             continue
         ended_at = cycle["ended_at"]
         ended_day = trade_us_session_date(ended_at)
@@ -1018,9 +1020,23 @@ def _build_allocation(positions: list[dict], cash: Decimal, chosen: dict[str, st
     buckets = {"core": ZERO, "satellite": ZERO}
     counts = {"core": 0, "satellite": 0}
     names = []
+    bond_names = []
+    bond_value = ZERO
     for row in positions:
         value = Decimal(row.get("market_value") or 0)
         if value <= ZERO:
+            continue
+        if row.get("asset_class") == "bond":
+            bond_value += value
+            bond_names.append(
+                {
+                    "symbol": row["symbol"],
+                    "ticker": (row["symbol"] or "").split(":")[-1],
+                    "sleeve": "债券",
+                    "sleeve_key": "bond",
+                    "market_value": value,
+                }
+            )
             continue
         sleeve = sleeve_of(row["symbol"], chosen)
         buckets[sleeve] += value
@@ -1060,6 +1076,20 @@ def _build_allocation(positions: list[dict], cash: Decimal, chosen: dict[str, st
                 "gap": _q(amount - target_amount) if key == "cash" else _q(target_amount - amount),
             }
         )
+    if bond_value > ZERO:
+        sleeves.append(
+            {
+                "key": "bond",
+                "label": "债券",
+                "target_pct": 0,
+                "target_amount": ZERO,
+                "current_pct": float(_q(bond_value / (equity + bond_value) * Decimal("100"), "0.1"))
+                if equity + bond_value > ZERO
+                else 0,
+                "current_amount": _q(bond_value),
+                "gap": ZERO,
+            }
+        )
     priced = []
     for row in names:
         weight = row["market_value"] / equity * Decimal("100") if equity > ZERO else ZERO
@@ -1070,6 +1100,16 @@ def _build_allocation(positions: list[dict], cash: Decimal, chosen: dict[str, st
                 "market_value": _q(row["market_value"]),
                 "weight": float(_q(weight, "0.1")),
                 "room": _q(cap - row["market_value"]),
+            }
+        )
+    for row in bond_names:
+        weight = row["market_value"] / (equity + bond_value) * Decimal("100") if equity + bond_value > ZERO else ZERO
+        priced.append(
+            {
+                **row,
+                "market_value": _q(row["market_value"]),
+                "weight": float(_q(weight, "0.1")),
+                "room": ZERO,
             }
         )
     priced.sort(key=lambda row: row["market_value"], reverse=True)
@@ -1176,6 +1216,17 @@ def build_strategy(
                 "status_note": history_notes[candidate["symbol"]],
             })
     cash = replay(trades).cash
+    held = [row["symbol"] for row in enriched]
+    if held:
+        from app.models.entities import SymbolMeta
+        from app.services.ledger import _asset_class
+
+        metas = {
+            meta.symbol: meta
+            for meta in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(held)).all()
+        }
+        for row in enriched:
+            row["asset_class"] = _asset_class(metas.get(row["symbol"]))
     return {
         **data,
         "warnings": [*data["warnings"], *history_notes.values()],

@@ -30,7 +30,7 @@ def attach_trade_history(db: Session, portfolio_id: int, payload: dict) -> dict:
         .filter(
             Trade.portfolio_id == portfolio_id,
             func.upper(Trade.symbol) == symbol,
-            Trade.side.in_(["Buy", "Sell", "Dividend"]),
+            Trade.side.in_(["Buy", "Sell", "Dividend", "Bonus"]),
         )
         .order_by(Trade.closing_time.asc(), Trade.id.asc())
         .all()

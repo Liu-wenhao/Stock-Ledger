@@ -70,8 +70,8 @@ def import_csv(
         if side not in VALID_SIDES:
             raise ValueError(f"Invalid Side: {side}")
         symbol = (raw.get(field_map["Symbol"]) or "").strip() or None
-        if side in {"Buy", "Sell"} and not symbol:
-            raise ValueError("Buy/Sell requires Symbol")
+        if side in {"Buy", "Sell", "Bonus"} and not symbol:
+            raise ValueError("Buy/Sell/Bonus requires Symbol")
         trade = Trade(
             portfolio_id=portfolio_id,
             symbol=symbol.upper() if symbol else None,

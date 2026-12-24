@@ -4,8 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-SideType = Literal["Buy", "Sell", "Dividend", "Withdrawal", "Deposit"]
-VALID_SIDES = {"Buy", "Sell", "Dividend", "Withdrawal", "Deposit"}
+SideType = Literal["Buy", "Sell", "Dividend", "Bonus", "Withdrawal", "Deposit"]
+VALID_SIDES = {"Buy", "Sell", "Dividend", "Bonus", "Withdrawal", "Deposit"}
 
 
 class TradeBase(BaseModel):

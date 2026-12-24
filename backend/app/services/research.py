@@ -37,7 +37,7 @@ TV_EXCHANGES = {
     "COHR": "NYSE", "HIMX": "NASDAQ", "NASA": "AMEX", "EWT": "AMEX",
     "CRCA": "AMEX", "CRCD": "CBOE", "NRIX": "NASDAQ", "OKLS": "AMEX",
     "PSQ": "AMEX", "QID": "AMEX", "SOXS": "AMEX", "SSG": "AMEX",
-    "RKLX": "NASDAQ", "RKLZ": "NASDAQ", "TSLQ": "NASDAQ", "SPCX": "NASDAQ", "XE": "NASDAQ",
+    "RKLX": "NASDAQ", "TSLQ": "NASDAQ", "SPCX": "NASDAQ", "XE": "NASDAQ",
 }
 logger = logging.getLogger(__name__)
 _lock = threading.RLock()
@@ -89,12 +89,15 @@ def company_url(symbol: str) -> str | None:
 
 
 def options(db: Session, portfolio_id: int, market: str) -> dict:
+    from app.services import hithink_finance
+
     symbols = position_symbols(db, portfolio_id, market, include_closed=True)
     held = set(position_symbols(db, portfolio_id, market, include_closed=False))
     names = {row.symbol: row.name for row in db.query(SymbolMeta).filter(SymbolMeta.symbol.in_(symbols)).all()} if symbols else {}
     return {
         "symbols": [{"symbol": symbol, "name": names.get(symbol), "closed": symbol not in held, "company_url": company_url(symbol)} for symbol in symbols],
         "sources": source_options(),
+        "enhancements": {"hithink_finance": hithink_finance.status()},
         "ai": research_ai.options(),
         "tradingagents": trading_agents.options(),
     }
@@ -335,6 +338,24 @@ def collect_run(run_id: str, session_factory=SessionLocal) -> None:
             try:
                 collected = collect_source(entry["key"], inputs)
                 materials = normalize_materials(collected["items"], entry["key"], since, through)
+                if entry["key"] == "company" and inputs.get("market") == "cn":
+                    try:
+                        from app.services import hithink_finance
+
+                        fields = hithink_finance.fetch_financial_fields(inputs["symbol"]) if hithink_finance.configured() else []
+                        if fields:
+                            materials.extend(normalize_materials([{
+                                "source": "同花顺金融数据",
+                                "title": f"{inputs.get('symbol')} 财务报表摘录",
+                                "summary": "同花顺 Financial-API 公开财报与指标摘录；报告期与字段名保留原文，不替代行情数据库。",
+                                "fields": fields,
+                            }], "company", since, through))
+                            note = str(collected.get("note") or "")
+                            collected["note"] = (note + " 已附加同花顺财务摘录。" if note else "已附加同花顺财务摘录。").strip()
+                            if collected.get("status") == "failed":
+                                collected["status"] = "partial"
+                    except Exception:
+                        logger.warning("同花顺财务增强失败 %s", inputs.get("symbol"))
                 entry.update(status=collected.get("status") if collected.get("status") in {"completed", "partial", "failed"} else "failed", count=len(materials), note=str(collected.get("note") or "")[:1000])
                 result["materials"].extend(materials)
             except Exception:

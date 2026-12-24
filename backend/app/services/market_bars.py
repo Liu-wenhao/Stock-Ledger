@@ -78,17 +78,23 @@ def store_key(market: str, symbol: str) -> str:
     text = (symbol or "").strip()
     if market == "cn":
         return (quote_code(text) or text).lower()
-    _exchange, ticker = split_symbol(text)
+    from app.services.symbols import listed_ticker
+
+    ticker = listed_ticker(text)
+    if not ticker:
+        _exchange, ticker = split_symbol(text)
     return (ticker or "").upper().replace("_", ".")
 
 
 def ensure_ohlc_schema(engine: Engine) -> None:
-    """Add nullable OHLC columns without changing existing close-only history."""
+    """Add nullable OHLC and turnover columns without changing existing close-only history."""
     with engine.begin() as connection:
         columns = {column["name"] for column in inspect(connection).get_columns("market_bar")}
         for column in ("open", "high", "low"):
             if column not in columns:
                 connection.execute(text(f"ALTER TABLE market_bar ADD COLUMN {column} DECIMAL(14, 4) NULL"))
+        if "amount" not in columns:
+            connection.execute(text("ALTER TABLE market_bar ADD COLUMN amount DECIMAL(18, 2) NULL"))
 
 
 def _price(value) -> float | None:
@@ -180,7 +186,7 @@ def _upsert_bars(db: Session):
                 "low": func.coalesce(stmt.excluded.low, MarketBar.low),
                 "close": stmt.excluded.close,
                 "volume": stmt.excluded.volume,
-                "amount": stmt.excluded.amount,
+                "amount": func.coalesce(stmt.excluded.amount, MarketBar.amount),
             },
         )
     from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -192,7 +198,7 @@ def _upsert_bars(db: Session):
         low=func.coalesce(stmt.inserted.low, MarketBar.low),
         close=stmt.inserted.close,
         volume=stmt.inserted.volume,
-        amount=stmt.inserted.amount,
+        amount=func.coalesce(stmt.inserted.amount, MarketBar.amount),
     )
 
 
@@ -643,6 +649,52 @@ def close_sums(db: Session, market: str, before: date, count: int = 19, window: 
     return sums
 
 
+def session_prices(db: Session, market: str, day: date) -> list[dict]:
+    """Tip closes already stored for one session, shaped like the live list used for MA20."""
+    rows = db.execute(
+        select(
+            MarketSymbol.symbol,
+            MarketSymbol.venue,
+            MarketBar.close,
+            MarketBar.open,
+            MarketBar.high,
+            MarketBar.low,
+            MarketBar.volume,
+            MarketBar.amount,
+        )
+        .join(MarketBar, MarketBar.symbol_id == MarketSymbol.id)
+        .where(
+            MarketSymbol.market == market,
+            MarketBar.bar_date == day,
+            MarketBar.close > 0,
+        )
+    ).all()
+    prices: list[dict] = []
+    for symbol, venue, close, open_, high, low, volume, amount in rows:
+        text = (symbol or "").strip()
+        if market == "us":
+            code = text.upper()
+        else:
+            lower = text.lower()
+            code = lower[2:] if lower.startswith(("sh", "sz", "bj")) else lower
+        prices.append(
+            {
+                "symbol": text if market == "us" else text.lower(),
+                "code": code,
+                "venue": int(venue or 0),
+                "price": float(close),
+                "open": None if open_ is None else float(open_),
+                "high": None if high is None else float(high),
+                "low": None if low is None else float(low),
+                # Live list drops zero-volume prints; stored tips may lack volume after a close-only write.
+                "volume": int(volume or 0) or 1,
+                "amount": None if amount is None else float(amount),
+                "prev_close": None,
+            }
+        )
+    return prices
+
+
 def append_session(db: Session, market: str, day: date, prices: list[dict]) -> int:
     """Store one finished session from the close snapshot.
 
@@ -684,7 +736,9 @@ def append_session(db: Session, market: str, day: date, prices: list[dict]) -> i
     if not rows and not reload:
         return 0
     if rows:
-        db.execute(_upsert_bars(db), rows)
+        # Keep a NULL turnover in the INSERT. MySQL otherwise drops the column
+        # and the duplicate-key update fails on new.amount.
+        db.execute(_upsert_bars(db).execution_options(render_nulls=True), rows)
         for start in range(0, len(touched), 2000):
             db.execute(
                 update(MarketSymbol)

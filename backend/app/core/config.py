@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     longbridge_quote_ws_url: str = ""
     longbridge_trade_ws_url: str = ""
     longbridge_region: str = ""
+    # Optional Tonghuashun Financial-API (fuyao.aicubes.cn). CN quote/bar gap fill only.
+    hithink_finance_api_key: SecretStr = SecretStr("")
+    hithink_finance_base_url: str = "https://fuyao.aicubes.cn"
+    hithink_finance_cooldown_seconds: int = Field(default=15, ge=1, le=600)
+    # Morning cross-market report. OpenAI-compatible chat API. Empty key does not call out.
+    report_ai_base_url: str = "https://nikoapi.xyz/v1"
+    report_ai_model: str = "gpt-6.3-astra"
+    report_ai_api_key: SecretStr = SecretStr("")
+    report_ai_timeout_seconds: int = Field(default=180, ge=30, le=300)
 
     @property
     def cors_origin_list(self) -> list[str]:
